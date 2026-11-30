@@ -2,6 +2,33 @@
 
 以下命令都用你自己的账号在 VM 上执行，不要交给 muse。配置文件是 `/etc/bw-gateway/env`（root:root，600）。
 
+## 管理面板（推荐）
+
+绑定、解绑、调换 UUID，新建、停用、更换 key，都可以在面板里点完，**立即生效，不用重启**。
+
+打开面板（在自己电脑上执行，窗口保持开着）：
+```
+gcloud compute ssh <VM名> -- -N -L 8081:127.0.0.1:8081
+```
+然后浏览器打开 http://127.0.0.1:8081 ，输入管理员密码。
+
+- **Agent 与授权**：所有 key；点名字进去绑定 / 解绑 / 调换 / 停用
+- **按机密查看**：每个机密现在被哪些 agent 能读
+- **操作记录**：谁在什么时候被绑了 / 解了什么
+
+第一次使用（只做一次）：
+```
+python3 /opt/bw-gateway/scripts/admin-password.py | sudo tee -a /etc/bw-gateway/env >/dev/null
+sudo cp /opt/bw-gateway/bw-gateway-admin.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now bw-gateway-admin
+sudo nano /usr/local/bin/bw-gateway-deploy    # 在 systemctl restart bw-gateway 下一行加：systemctl restart bw-gateway-admin
+```
+改密码：先删掉旧行 `sudo sed -i '/^GATEWAY_ADMIN_PASSWORD_HASH=/d' /etc/bw-gateway/env`，再执行上面第一条，然后 `sudo systemctl restart bw-gateway-admin`。
+
+面板绑定存在 `/var/lib/bw-gateway/grants.json`（只有 key 的哈希，没有 key 和机密的值）。配置文件里的 key 也会出现在面板里，可以给它绑定 UUID、停用；但更换或删除它仍然要改配置文件。带 `by-uuid` 的 key 拿到任何 UUID 都能读，绑定对它不起限制作用：在面板里新建一把 key、绑定好 UUID 交给 agent，再把旧 key 停用。
+
+下面是不用面板时的命令行做法。
+
 ## 查看配置
 
 只看每行的名字，值全部隐藏（可以放心截图）：
@@ -86,12 +113,17 @@ sudo journalctl -u bw-gateway --no-pager | grep audit | tail -50
 ```
 sudo journalctl -u bw-gateway --no-pager | grep -E 'auth failed|lockout' | tail -50
 ```
+面板的登录和授权变更：
+```
+sudo journalctl -u bw-gateway-admin --no-pager | grep -E 'admin (action|login)' | tail -50
+```
 
 ## 服务
 
 ```
 sudo systemctl restart bw-gateway                     # 改配置后必须重启
 systemctl status bw-gateway --no-pager | head -5
+systemctl status bw-gateway-admin --no-pager | head -5  # 管理面板
 systemctl status cloudflared --no-pager | head -5     # Cloudflare Tunnel
 ```
 

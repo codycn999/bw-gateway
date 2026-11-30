@@ -1,0 +1,241 @@
+"""Tests for the admin panel (admin.py) and panel grants in the gateway."""
+import hashlib
+import importlib
+import json
+import os
+import re
+import sys
+import uuid
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_app import (DB_ID, KEY_A, KEY_D, PROJ, SECRETS, FakeClient, FakeSecrets,  # noqa: E402
+                      bearer)
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import grants as G  # noqa: E402
+
+PASSWORD = "correct horse battery"
+LOCAL = "http://127.0.0.1:8081"
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    for k in list(os.environ):
+        if k.startswith(("GATEWAY_", "BWS_")):
+            monkeypatch.delenv(k)
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+    mkhash = importlib.import_module("admin-password").make_hash
+    monkeypatch.setenv("BW_GATEWAY_CONFIG_FILE", "/nonexistent")
+    monkeypatch.setenv("GATEWAY_GRANTS_FILE", str(tmp_path / "state" / "grants.json"))
+    monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.fake")
+    monkeypatch.setenv("BWS_ORGANIZATION_ID", str(uuid.uuid4()))
+    monkeypatch.setenv("GATEWAY_KEY_CODY", hashlib.sha256(KEY_A.encode()).hexdigest() + ":OPENAI_*")
+    monkeypatch.setenv("GATEWAY_KEY_CHAT", hashlib.sha256(KEY_D.encode()).hexdigest() + ":by-uuid")
+    monkeypatch.setenv("GATEWAY_ADMIN_PASSWORD_HASH", mkhash(PASSWORD))
+    monkeypatch.setenv("GATEWAY_RATE_PER_MIN", "1000")
+    import app as appmod
+    appmod = importlib.reload(appmod)
+    monkeypatch.setattr(appmod.Vault, "_login", lambda self: (FakeClient(), "org"))
+    import admin as adminmod
+    adminmod = importlib.reload(adminmod)
+    adminmod.LOCAL_PEERS.add("testclient")
+    FakeSecrets.calls.clear()
+    gw = TestClient(appmod.app)
+    adm = TestClient(adminmod.app, base_url=LOCAL, follow_redirects=False)
+    return gw, adm, adminmod, tmp_path
+
+
+def login(adm):
+    r = adm.post("/login", data={"password": PASSWORD})
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    page = adm.get("/").text
+    return re.search(r"name=csrf value='([^']+)'", page).group(1)
+
+
+def do(adm, csrf, **fields):
+    return adm.post("/do", data=dict(fields, csrf=csrf))
+
+
+def create(adm, csrf, name):
+    r = do(adm, csrf, op="create", name=name)
+    assert r.status_code == 200, r.text
+    return re.search(r"(bwg_[A-Za-z0-9_-]+)", r.text).group(1)
+
+
+def flash(adm, path="/"):
+    return adm.get(path).text
+
+
+def test_guard_local_only(env):
+    gw, adm, adminmod, _ = env
+    from fastapi.testclient import TestClient
+    assert TestClient(adminmod.app, base_url="http://evil.example:8081").get("/login").status_code == 403
+    assert adm.get("/login", headers={"cf-connecting-ip": "1.2.3.4"}).status_code == 403
+    assert adm.get("/login", headers={"x-forwarded-for": "1.2.3.4"}).status_code == 403
+    adminmod.LOCAL_PEERS.discard("testclient")
+    assert adm.get("/login").status_code == 403
+
+
+def test_login_required_and_wrong_password(env):
+    _, adm, _, _ = env
+    r = adm.get("/")
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    r = adm.post("/login", data={"password": "nope"})
+    assert "m=" in r.headers["location"]
+    assert adm.get("/").status_code == 303
+    r = adm.get("/login")
+    assert "csp" not in r.text and "frame-ancestors 'none'" in r.headers["content-security-policy"]
+
+
+def test_login_lockout(env):
+    _, adm, _, _ = env
+    for _ in range(5):
+        adm.post("/login", data={"password": "nope"})
+    r = adm.post("/login", data={"password": PASSWORD})
+    assert "/login?m=" in r.headers["location"]
+
+
+def test_csrf_and_origin(env):
+    _, adm, _, _ = env
+    csrf = login(adm)
+    assert adm.post("/do", data={"op": "create", "name": "x"}).status_code == 403
+    r = adm.post("/do", data={"op": "create", "name": "x", "csrf": csrf}, headers={"origin": "http://evil.example"})
+    assert r.status_code == 403
+
+
+def test_create_grant_revoke_flow(env):
+    gw, adm, _, tmp = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    h = bearer(key)
+    assert gw.get("/v1/whoami", headers=h).json() == {"agent": "muse", "allow": []}
+    assert gw.get("/v1/value/" + DB_ID, headers=h).status_code == 404
+
+    r = do(adm, csrf, op="grant", agent="muse", target=DB_ID.upper(), back="/agent/muse")
+    assert r.status_code == 303
+    assert "已把机密 DB_PASSWORD 绑定给 muse" in flash(adm, "/agent/muse")
+    assert gw.get("/v1/value/" + DB_ID, headers=h).text == "db-pass"
+    assert [s["name"] for s in gw.get("/v1/secrets", headers=h).json()["secrets"]] == ["DB_PASSWORD"]
+    assert gw.get("/v1/value/DB_USER", headers=h).status_code == 404
+
+    # the file holds only the hash, never the key
+    raw = (tmp / "state" / "grants.json").read_text()
+    assert key not in raw and hashlib.sha256(key.encode()).hexdigest() in raw
+    assert oct(os.stat(tmp / "state" / "grants.json").st_mode & 0o777) == "0o600"
+
+    do(adm, csrf, op="revoke", agent="muse", target=DB_ID, back="/agent/muse")
+    assert gw.get("/v1/value/" + DB_ID, headers=h).status_code == 404
+    assert gw.get("/v1/secrets", headers=h).json()["secrets"] == []
+
+
+def test_grant_project_and_pick(env):
+    gw, adm, _, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "ci")
+    do(adm, csrf, op="grant", agent="ci", pick=PROJ)
+    r = gw.get("/v1/projects/%s/secrets" % PROJ, headers=bearer(key))
+    assert [s["name"] for s in r.json()["secrets"]] == ["DB_PASSWORD", "DB_USER"]
+    assert sorted(s["name"] for s in gw.get("/v1/secrets", headers=bearer(key)).json()["secrets"]) == \
+        ["DB_PASSWORD", "DB_USER"]
+
+
+def test_grant_unknown_or_bad_uuid(env):
+    _, adm, _, _ = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    do(adm, csrf, op="grant", agent="muse", target=str(uuid.uuid4()), back="/agent/muse")
+    assert "机器账户看不到这个 UUID" in flash(adm, "/agent/muse")
+    do(adm, csrf, op="grant", agent="muse", target="'><script>", back="/agent/muse")
+    page = flash(adm, "/agent/muse")
+    assert "不是合法的 UUID" in page and "<script>" not in page
+    do(adm, csrf, op="grant", agent="ghost", target=DB_ID)
+    assert "没有这个 agent" in flash(adm)
+
+
+def test_move_between_agents(env):
+    gw, adm, _, _ = env
+    csrf = login(adm)
+    k1, k2 = create(adm, csrf, "a1"), create(adm, csrf, "a2")
+    do(adm, csrf, op="grant", agent="a1", target=DB_ID)
+    do(adm, csrf, op="move", agent="a1", to="a2", target=DB_ID)
+    assert gw.get("/v1/value/" + DB_ID, headers=bearer(k1)).status_code == 404
+    assert gw.get("/v1/value/" + DB_ID, headers=bearer(k2)).text == "db-pass"
+    assert "从 a1 调换" in adm.get("/agent/a2").text
+
+
+def test_env_agent_grants_and_disable(env):
+    gw, adm, _, _ = env
+    csrf = login(adm)
+    h = bearer(KEY_A)
+    assert gw.get("/v1/value/" + DB_ID, headers=h).status_code == 404
+    do(adm, csrf, op="grant", agent="cody", target=DB_ID)
+    assert gw.get("/v1/value/" + DB_ID, headers=h).text == "db-pass"
+    assert gw.get("/v1/value/OPENAI_API_KEY", headers=h).text == "sk-openai"  # env rule still applies
+    do(adm, csrf, op="disable", agent="cody")
+    assert gw.get("/v1/whoami", headers=h).status_code == 401
+    do(adm, csrf, op="enable", agent="cody")
+    assert gw.get("/v1/whoami", headers=h).status_code == 200
+    # env keys cannot be rotated or deleted from the panel
+    do(adm, csrf, op="delete", agent="cody", confirm="cody")
+    assert "只能在 VM 上删除" in flash(adm)
+    do(adm, csrf, op="rotate", agent="cody")
+    assert "只能在 VM 上更换" in flash(adm)
+    # and a panel agent may not take an env name
+    do(adm, csrf, op="create", name="cody")
+    assert "配置文件里已有同名 key" in flash(adm)
+
+
+def test_rotate_and_delete(env):
+    gw, adm, _, _ = env
+    csrf = login(adm)
+    old = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant", agent="muse", target=DB_ID)
+    r = do(adm, csrf, op="rotate", agent="muse")
+    new = re.search(r"(bwg_[A-Za-z0-9_-]+)", r.text).group(1)
+    assert gw.get("/v1/whoami", headers=bearer(old)).status_code == 401
+    assert gw.get("/v1/value/" + DB_ID, headers=bearer(new)).text == "db-pass"
+    do(adm, csrf, op="delete", agent="muse", confirm="wrong")
+    assert "确认删除" in flash(adm)
+    do(adm, csrf, op="delete", agent="muse", confirm="muse")
+    assert gw.get("/v1/whoami", headers=bearer(new)).status_code == 401
+
+
+def test_pages_render_without_values(env):
+    _, adm, _, _ = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    do(adm, csrf, op="grant", agent="muse", target=DB_ID)
+    pages = [adm.get(p) for p in ("/", "/agent/muse", "/agent/chat", "/secrets", "/log")]
+    assert all(p.status_code == 200 for p in pages)
+    text = "".join(p.text for p in pages)
+    for s in SECRETS.values():
+        assert len(s.value) < 4 or s.value not in text
+    assert "by-uuid" in pages[0].text
+    assert "DB_PASSWORD" in pages[3].text and "muse" in pages[3].text
+    assert "绑定" in pages[4].text
+    assert adm.get("/agent/ghost").status_code == 404
+
+
+def test_logout(env):
+    _, adm, _, _ = env
+    csrf = login(adm)
+    adm.post("/logout", data={"csrf": csrf})
+    assert adm.get("/").status_code == 303
+
+
+def test_store_reloads_on_change_and_fails_closed(tmp_path):
+    path = str(tmp_path / "g.json")
+    writer, reader = G.GrantStore(path), G.GrantStore(path)
+    assert reader.data()["agents"] == {}
+    writer.update(lambda d: G.create_agent(d, "x", "a" * 64, "", set()))
+    assert "x" in reader.data()["agents"]
+    writer.update(lambda d: G.grant(d, "x", DB_ID, "secret", "DB", "", set()))
+    assert DB_ID in reader.data()["agents"]["x"]["grants"]
+    with open(path, "w") as f:
+        f.write("{broken")
+    assert reader.data()["agents"] == {}
+    assert json.loads(json.dumps(G.empty()))["version"] == 1

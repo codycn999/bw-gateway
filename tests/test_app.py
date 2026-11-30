@@ -68,13 +68,14 @@ class FakeClient:
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
 
     for k in list(os.environ):
         if k.startswith(("GATEWAY_", "BWS_")):
             monkeypatch.delenv(k)
     monkeypatch.setenv("BW_GATEWAY_CONFIG_FILE", "/nonexistent")
+    monkeypatch.setenv("GATEWAY_GRANTS_FILE", str(tmp_path / "grants.json"))
     monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.fake")
     monkeypatch.setenv("BWS_ORGANIZATION_ID", str(uuid.uuid4()))
     monkeypatch.setenv("GATEWAY_KEY_CODY", hashlib.sha256(KEY_A.encode()).hexdigest() + ":OPENAI_*, GITHUB_TOKEN,DUP")

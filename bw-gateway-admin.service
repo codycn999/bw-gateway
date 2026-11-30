@@ -1,0 +1,26 @@
+[Unit]
+Description=bw-gateway admin panel (127.0.0.1:8081, reach it through an SSH port-forward)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bw-gateway
+Group=bw-gateway
+WorkingDirectory=/opt/bw-gateway
+EnvironmentFile=/etc/bw-gateway/env
+ExecStart=/opt/bw-gateway/venv/bin/uvicorn admin:app --host 127.0.0.1 --port 8081
+Restart=on-failure
+RestartSec=5s
+Environment=PYTHONUNBUFFERED=1
+# /var/lib/bw-gateway (grants.json) is the only writable path.
+StateDirectory=bw-gateway
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target
