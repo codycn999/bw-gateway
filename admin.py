@@ -29,8 +29,22 @@ SESSION_IDLE = gw._int(_cfg, "GATEWAY_ADMIN_SESSION_IDLE", 1800)
 SESSION_MAX = gw._int(_cfg, "GATEWAY_ADMIN_SESSION_MAX", 8 * 3600)
 LOCAL_PEERS = {"127.0.0.1", "::1"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
-PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "cf-visitor", "x-forwarded-for", "x-real-ip", "forwarded")
+PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "cf-visitor", "cf-access-jwt-assertion",
+                 "x-forwarded-for", "x-real-ip", "forwarded")
 COOKIE = "bwg_admin"
+
+# Optional remote access through the Cloudflare tunnel, behind Cloudflare
+# Access (Google login). Every proxied request must carry a valid Access JWT
+# for this application and an allowed email; the admin password is still
+# required on top. Without these settings the panel is loopback/SSH only.
+ACCESS_TEAM = _cfg.get("GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN", "").strip().lower()
+ACCESS_TEAM = ACCESS_TEAM.replace("https://", "").replace("http://", "").strip("/")
+ACCESS_AUD = _cfg.get("GATEWAY_ADMIN_ACCESS_AUD", "").strip()
+ACCESS_EMAILS = {e.strip().lower() for e in _cfg.get("GATEWAY_ADMIN_ALLOWED_EMAILS", "").split(",") if e.strip()}
+ACCESS_ON = bool(ACCESS_TEAM and ACCESS_AUD and ACCESS_EMAILS)
+if any((ACCESS_TEAM, ACCESS_AUD, ACCESS_EMAILS)) and not ACCESS_ON:
+    log.error("admin: GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN, GATEWAY_ADMIN_ACCESS_AUD and "
+              "GATEWAY_ADMIN_ALLOWED_EMAILS must all be set; remote access stays off")
 
 try:
     from zoneinfo import ZoneInfo
@@ -66,11 +80,12 @@ class Sessions:
         self._lock = threading.Lock()
         self._s: Dict[str, dict] = {}
 
-    def create(self) -> str:
+    def create(self, email: Optional[str] = None) -> str:
         token = secrets.token_urlsafe(32)
         now = time.monotonic()
         with self._lock:
-            self._s[token] = {"csrf": secrets.token_urlsafe(24), "born": now, "seen": now, "flash": []}
+            self._s[token] = {"csrf": secrets.token_urlsafe(24), "born": now, "seen": now, "flash": [],
+                              "email": email}
         return token
 
     def get(self, token: Optional[str]) -> Optional[dict]:
@@ -95,8 +110,39 @@ SESSIONS = Sessions()
 
 
 # ---------------------------------------------------------------------------
-# Request guard: loopback only, never through a proxy, no DNS rebinding
+# Request guard: loopback only. Proxied requests (the tunnel) only with a
+# valid Cloudflare Access token; no DNS rebinding.
 # ---------------------------------------------------------------------------
+
+_jwks = None
+
+
+def access_signing_key(token: str):
+    """Public key for this Access token, from the team's JWKS (cached)."""
+    global _jwks
+    import jwt
+    if _jwks is None:
+        _jwks = jwt.PyJWKClient("https://%s/cdn-cgi/access/certs" % ACCESS_TEAM, cache_keys=True, lifespan=3600)
+    return _jwks.get_signing_key_from_jwt(token).key
+
+
+def access_email(token: str) -> Optional[str]:
+    """Verified, allowed email from a Cf-Access-Jwt-Assertion, else None."""
+    if not ACCESS_ON or not token:
+        return None
+    try:
+        import jwt
+        claims = jwt.decode(token, access_signing_key(token), algorithms=["RS256"], audience=ACCESS_AUD,
+                            issuer="https://" + ACCESS_TEAM, leeway=30,
+                            options={"require": ["exp", "iat", "aud", "iss"]})
+    except Exception as e:
+        log.warning("admin: cloudflare access token rejected: %s", type(e).__name__)
+        return None
+    email = str(claims.get("email", "")).lower()
+    if email not in ACCESS_EMAILS:
+        log.warning("admin: cloudflare access email not allowed: %s", email[:80])
+        return None
+    return email
 
 
 @app.middleware("http")
@@ -104,10 +150,15 @@ async def guard(request: Request, call_next):
     peer = request.client.host if request.client else ""
     host = request.headers.get("host", "")
     hostname = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-    if peer not in LOCAL_PEERS or any(h in request.headers for h in PROXY_HEADERS) or hostname not in LOCAL_HOSTS:
+    proxied = any(h in request.headers for h in PROXY_HEADERS) or hostname not in LOCAL_HOSTS
+    email = None
+    if peer in LOCAL_PEERS and proxied:
+        email = access_email(request.headers.get("cf-access-jwt-assertion", ""))
+    if peer not in LOCAL_PEERS or (proxied and email is None):
         log.warning("admin refused peer=%s host=%s path=%s", peer, host[:80], request.url.path)
-        return PlainTextResponse("forbidden: the admin panel only answers on 127.0.0.1 "
-                                 "(use an SSH port-forward)", status_code=403)
+        return PlainTextResponse("forbidden: the admin panel answers on 127.0.0.1 (SSH port-forward)"
+                                 + (" or through Cloudflare Access" if ACCESS_ON else ""), status_code=403)
+    request.state.email = email
     if request.method == "POST":
         origin = request.headers.get("origin")
         if origin and origin not in ("http://" + host, "https://" + host):
@@ -129,7 +180,11 @@ async def form(request: Request) -> Dict[str, str]:
 
 
 def session_of(request: Request) -> Optional[dict]:
-    return SESSIONS.get(request.cookies.get(COOKIE))
+    s = SESSIONS.get(request.cookies.get(COOKIE))
+    # A session lives where it was opened: locally, or for one Access identity.
+    if s is not None and s.get("email") != getattr(request.state, "email", None):
+        return None
+    return s
 
 
 def require(request: Request, f: Optional[Dict[str, str]] = None) -> dict:
@@ -354,10 +409,12 @@ async def login(request: Request):
         LOGIN_LIMITER.record_failure("admin")
         log.warning("admin login failed")
         return RedirectResponse("/login?m=" + quote("密码不对"), status_code=303)
-    token = SESSIONS.create()
-    log.info("admin login ok")
+    email = getattr(request.state, "email", None)
+    token = SESSIONS.create(email)
+    log.info("admin login ok via=%s", ("cloudflare-access " + email) if email else "local")
     r = RedirectResponse("/", status_code=303)
-    r.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/", max_age=SESSION_MAX)
+    r.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/", max_age=SESSION_MAX,
+                 secure=bool(email))
     return r
 
 
@@ -636,4 +693,4 @@ async def do(request: Request):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "password_set": bool(PASSWORD_HASH)}
+    return {"status": "ok", "password_set": bool(PASSWORD_HASH), "cloudflare_access": ACCESS_ON}

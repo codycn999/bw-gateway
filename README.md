@@ -120,6 +120,28 @@ gcloud compute ssh <vm> -- -N -L 8081:127.0.0.1:8081    # or: ssh -N -L 8081:127
 Agents' SSH keys that are limited to `permitopen="127.0.0.1:8080"` cannot
 reach the panel.
 
+### Optional: open the panel from a browser with Google login
+
+Put the panel on its own hostname in the Cloudflare tunnel
+(`bw-admin.<domain>` → `http://localhost:8081`) and protect that hostname with
+a Cloudflare Access application that uses Google as its login method and
+allows only your email. Then set on the VM:
+
+```bash
+GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com
+GATEWAY_ADMIN_ACCESS_AUD=<Application Audience (AUD) tag>
+GATEWAY_ADMIN_ALLOWED_EMAILS=you@gmail.com
+```
+
+With these set, the panel accepts a request that came through the tunnel only
+if its `Cf-Access-Jwt-Assertion` is signed by your team (keys from
+`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`), is for this
+application's AUD, is unexpired and names an allowed email. So a tunnel route
+without Access, or someone else's Access app, still gets 403. The admin
+password is still required, and a session only works for the identity
+(or the local connection) it was opened from. Without these settings, every
+proxied request gets 403 and the SSH port-forward is the only way in.
+
 ## Limits and logging
 
 - 60 requests per key per minute (`GATEWAY_RATE_PER_MIN`).

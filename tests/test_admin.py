@@ -239,3 +239,87 @@ def test_store_reloads_on_change_and_fails_closed(tmp_path):
         f.write("{broken")
     assert reader.data()["agents"] == {}
     assert json.loads(json.dumps(G.empty()))["version"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Remote access through the Cloudflare tunnel, behind Cloudflare Access
+# ---------------------------------------------------------------------------
+
+TEAM = "myteam.cloudflareaccess.com"
+AUD = "a" * 64
+REMOTE = "https://admin.example.com"
+
+
+@pytest.fixture
+def access(env, monkeypatch):
+    import time as _t
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN", "https://" + TEAM + "/")
+    monkeypatch.setenv("GATEWAY_ADMIN_ACCESS_AUD", AUD)
+    monkeypatch.setenv("GATEWAY_ADMIN_ALLOWED_EMAILS", "Owner@Example.com, second@example.com")
+    import admin as adminmod
+    adminmod = importlib.reload(adminmod)
+    adminmod.LOCAL_PEERS.add("testclient")
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(adminmod, "access_signing_key", lambda token: key.public_key())
+
+    def token(email="owner@example.com", aud=AUD, iss="https://" + TEAM, exp=600, signer=key):
+        now = int(_t.time())
+        return jwt.encode({"email": email, "aud": [aud], "iss": iss, "iat": now, "exp": now + exp},
+                          signer, algorithm="RS256")
+
+    def remote(tok=None):
+        c = TestClient(adminmod.app, base_url=REMOTE, follow_redirects=False)
+        c.headers.update({"cf-connecting-ip": "203.0.113.9", "cf-ray": "x"})
+        if tok:
+            c.headers["cf-access-jwt-assertion"] = tok
+        return c
+
+    local = TestClient(adminmod.app, base_url=LOCAL, follow_redirects=False)
+    return adminmod, token, remote, local, other
+
+
+def test_access_required_through_tunnel(access):
+    adminmod, token, remote, local, other = access
+    assert adminmod.ACCESS_ON
+    assert remote().get("/login").status_code == 403
+    assert remote(token()).get("/login").status_code == 200
+    assert remote(token(email="Second@example.com")).get("/login").status_code == 200
+    for bad in (token(email="intruder@example.com"), token(aud="b" * 64), token(iss="https://evil.cloudflareaccess.com"),
+                token(exp=-120), token(signer=other), "not-a-jwt"):
+        assert remote(bad).get("/login").status_code == 403
+    # loopback without proxy headers still works (SSH port-forward)
+    assert local.get("/login").status_code == 200
+
+
+def test_access_login_still_needs_password(access):
+    _, token, remote, _, _ = access
+    c = remote(token())
+    assert c.post("/login", data={"password": "nope"}).headers["location"].startswith("/login?m=")
+    r = c.post("/login", data={"password": PASSWORD})
+    assert r.status_code == 303 and "secure" in r.headers["set-cookie"].lower()
+    assert c.get("/").status_code == 200
+
+
+def test_session_bound_to_identity(access):
+    _, token, remote, local, _ = access
+    c = remote(token())
+    c.post("/login", data={"password": PASSWORD})
+    cookie = c.cookies.get("bwg_admin")
+    # same cookie, other identity or no tunnel: logged out
+    d = remote(token(email="second@example.com"))
+    d.cookies.set("bwg_admin", cookie)
+    assert d.get("/").status_code == 303
+    local.cookies.set("bwg_admin", cookie)
+    assert local.get("/").status_code == 303
+
+
+def test_access_off_refuses_tunnel(env):
+    _, adm, adminmod, _ = env
+    assert not adminmod.ACCESS_ON
+    assert adm.get("/login", headers={"cf-access-jwt-assertion": "x", "cf-ray": "y"}).status_code == 403
