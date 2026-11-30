@@ -44,7 +44,15 @@ ACCESS_EMAILS = {e.strip().lower() for e in _cfg.get("GATEWAY_ADMIN_ALLOWED_EMAI
 ACCESS_ON = bool(ACCESS_TEAM and ACCESS_AUD and ACCESS_EMAILS)
 # Opt-in: a verified Access login (allowed Google account) is enough, no admin
 # password. Loopback / SSH access still needs the password.
-ACCESS_SKIP_PASSWORD = ACCESS_ON and _cfg.get("GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD", "").lower() in ("1", "true", "yes")
+# The panel's 设置 page can change it; the env value is only the default.
+ACCESS_SKIP_PASSWORD_DEFAULT = _cfg.get("GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD", "").lower() in ("1", "true", "yes")
+
+
+def skip_password() -> bool:
+    if not ACCESS_ON:
+        return False
+    v = gw.GRANTS.data().get("settings", {}).get("access_skip_password")
+    return ACCESS_SKIP_PASSWORD_DEFAULT if v is None else bool(v)
 if any((ACCESS_TEAM, ACCESS_AUD, ACCESS_EMAILS)) and not ACCESS_ON:
     log.error("admin: GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN, GATEWAY_ADMIN_ACCESS_AUD and "
               "GATEWAY_ADMIN_ALLOWED_EMAILS must all be set; remote access stays off")
@@ -339,7 +347,7 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 def page(title: str, body: str, s: Optional[dict]) -> str:
     nav = ""
     if s is not None:
-        nav = ("<nav><a href='/'>Agent 与授权</a><a href='/secrets'>按机密查看</a><a href='/log'>操作记录</a></nav>"
+        nav = ("<nav><a href='/'>Agent 与授权</a><a href='/secrets'>按机密查看</a><a href='/log'>操作记录</a><a href='/settings'>设置</a></nav>"
                "<form method=post action='/logout'><input type=hidden name=csrf value='%s'>"
                "<button>退出</button></form>" % esc(s["csrf"]))
     flash = ""
@@ -365,9 +373,15 @@ def btn(s: dict, op: str, label: str, fields: Dict[str, str], cls: str = "", con
             % (csrf_field(s), esc(op), esc(confirm_back), hidden, cls, esc(label)))
 
 
+def reads_everything(a: dict) -> bool:
+    """by-uuid or '*' keys read any secret; per-uuid bindings mean nothing to them."""
+    return gw.BY_UUID in a["patterns"] or "*" in a["patterns"]
+
+
 def agent_select(name: str, exclude: str = "") -> str:
     opts = "".join("<option value='%s'>%s</option>" % (esc(a["name"]), esc(a["name"]))
-                   for a in all_agents() if a["name"] != exclude)
+                   for a in all_agents()
+                   if a["name"] != exclude and not a["disabled"] and not reads_everything(a))
     return "<select name='%s' required><option value=''>选择 agent</option>%s</select>" % (esc(name), opts)
 
 
@@ -393,7 +407,7 @@ def login_form(request: Request):
     if session_of(request):
         return RedirectResponse("/", status_code=303)
     email = getattr(request.state, "email", None)
-    if email and ACCESS_SKIP_PASSWORD:
+    if email and skip_password():
         return start_session(email)
     if not PASSWORD_HASH:
         body = ("<h1>还没有设置管理员密码</h1><div class=card><p>在 VM 上执行：</p><pre class=mono>"
@@ -424,7 +438,7 @@ async def login(request: Request):
 def start_session(email: Optional[str]) -> RedirectResponse:
     token = SESSIONS.create(email)
     log.info("admin login ok via=%s by=%s", ("cloudflare-access " + email) if email else "local",
-             "access-only" if email and ACCESS_SKIP_PASSWORD else "password")
+             "access-only" if email and skip_password() else "password")
     r = RedirectResponse("/", status_code=303)
     r.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/", max_age=SESSION_MAX,
                  secure=bool(email))
@@ -436,7 +450,8 @@ async def logout(request: Request):
     f = await form(request)
     require(request, f)
     SESSIONS.drop(request.cookies.get(COOKIE))
-    r = RedirectResponse("/login", status_code=303)
+    via_access = getattr(request.state, "email", None) is not None
+    r = RedirectResponse("/cdn-cgi/access/logout" if via_access else "/login", status_code=303)
     r.delete_cookie(COOKIE, path="/")
     return r
 
@@ -562,7 +577,9 @@ def by_secret(request: Request):
     pnames = project_names()
     d = STORE.data()
     env = env_agents()
-    agents = [a for a in all_agents() if not a["disabled"]]
+    active = [a for a in all_agents() if not a["disabled"]]
+    agents = [a for a in active if not reads_everything(a)]
+    broad = [a["name"] for a in active if reads_everything(a)]
 
     def readers(sec: dict) -> str:
         out = []
@@ -576,8 +593,6 @@ def by_secret(request: Request):
                 how = "项目绑定"
             elif a["name"] in env and env[a["name"]].can_read(sec["key"], sec["id"], sec["project_ids"]):
                 how = "配置规则"
-            elif gw.BY_UUID in a["patterns"]:
-                how = "by-uuid"
             if how:
                 cls = "warn" if how == "by-uuid" else ("ok" if "绑定" in how else "")
                 out.append("<a class='tag %s' href='/agent/%s' title='%s'>%s</a>"
@@ -588,7 +603,10 @@ def by_secret(request: Request):
     for sec in index:
         for p in (sec["project_ids"] or [""]):
             groups.setdefault(p, []).append(sec)
-    body = "<h1>按机密查看</h1><p class=mute>每个机密现在能被哪些 agent 读取。绿色是面板绑定，黄色是 by-uuid（拿到 UUID 就能读）。</p>"
+    body = "<h1>按机密查看</h1><p class=mute>每个机密现在能被哪些 agent 读取。绿色是面板绑定，灰色是配置文件规则。</p>"
+    if broad:
+        body += ("<div class=flash>不在下表中：%s。它们是 by-uuid 或全部机密的 key，能读所有机密，不按 UUID 绑定。"
+                 "</div>" % esc("、".join(broad)))
     for p in sorted(groups, key=lambda p: (p == "", pnames.get(p, p))):
         title = ("项目 %s <span class='mono mute'>%s</span>" % (esc(pnames.get(p, "")), esc(p))) if p else "不在项目里的机密"
         rows = ""
@@ -609,7 +627,30 @@ def by_secret(request: Request):
     return HTMLResponse(page("按机密查看", body, s))
 
 
-ACTION_NAMES = {"create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page(request: Request):
+    s = require(request)
+    if not ACCESS_ON:
+        body = ("<h1>设置</h1><div class=card><p>Cloudflare Access（Google 登录）未配置，面板只能通过 SSH 打开，"
+                "始终需要管理员密码。</p></div>")
+        return HTMLResponse(page("设置", body, s))
+    on = skip_password()
+    state = ("<b class=warn>关闭</b>：Google 登录后直接进入面板" if on
+             else "<b class=ok>开启</b>：Google 登录后还要输入管理员密码")
+    toggle = btn(s, "setting", "改为不需要密码" if not on else "改为需要密码",
+                 {"key": "access_skip_password", "value": "0" if on else "1"}, "danger" if not on else "primary",
+                 "/settings")
+    warn = ""
+    if on and not PASSWORD_HASH:
+        warn = "<p class=err>还没有设置管理员密码，开启前先在 VM 上设置，否则将无法通过网页登录。</p>"
+    body = ("<h1>设置</h1><h2>Google 登录后的管理员密码</h2><div class=card><p>当前：%s</p>%s"
+            "<p class=row>%s</p><p class=mute>关闭后，面板只靠 Google 账号和 Cloudflare Access 策略把关，"
+            "请确保 Google 账号开启了两步验证。通过 SSH 打开面板时始终需要密码。改动立即生效。</p></div>"
+            % (state, warn, toggle))
+    return HTMLResponse(page("设置", body, s))
+
+
+ACTION_NAMES = {"setting": "设置","create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
                 "grant": "绑定", "revoke": "解绑", "move": "调换", "note": "备注"}
 
 
@@ -659,10 +700,18 @@ async def do(request: Request):
                 return show_key(s, name, key, "新建")
             STORE.update(lambda d: G.rotate_key(d, name, digest))
             return show_key(s, name, key, "更换后")
-        name = G.check_name(f.get("agent"))
+        name = G.check_name(f.get("agent")) if op != "setting" else ""
         if op in ("disable", "enable"):
             STORE.update(lambda d: G.set_disabled(d, name, op == "disable", env))
             msg = "已停用 %s，它的 key 立即失效" % name if op == "disable" else "已重新启用 %s" % name
+        elif op == "setting":
+            if f.get("key") != "access_skip_password" or not ACCESS_ON:
+                raise G.GrantError("未知设置")
+            value = f.get("value") == "1"
+            if not value and not PASSWORD_HASH:
+                raise G.GrantError("还没有设置管理员密码，不能开启密码验证")
+            STORE.update(lambda d: G.set_setting(d, "access_skip_password", value))
+            msg = "已改为：Google 登录后%s管理员密码" % ("不需要" if value else "需要")
         elif op == "note":
             STORE.update(lambda d: G.set_note(d, name, f.get("note", "").strip()[:200], env))
             msg = "备注已保存"
@@ -707,4 +756,4 @@ async def do(request: Request):
 @app.get("/health")
 def health():
     return {"status": "ok", "password_set": bool(PASSWORD_HASH), "cloudflare_access": ACCESS_ON,
-            "access_skips_password": ACCESS_SKIP_PASSWORD}
+            "access_skips_password": skip_password()}

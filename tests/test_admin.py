@@ -340,7 +340,7 @@ def test_access_can_skip_password(access, monkeypatch):
     # off by default: the password page shows
     c = remote(token())
     assert "type=password" in c.get("/login").text
-    monkeypatch.setattr(adminmod, "ACCESS_SKIP_PASSWORD", True)
+    monkeypatch.setattr(adminmod, "ACCESS_SKIP_PASSWORD_DEFAULT", True)
     r = c.get("/login")
     assert r.status_code == 303 and r.headers["location"] == "/"
     assert c.get("/").status_code == 200
@@ -357,4 +357,47 @@ def test_skip_password_needs_access(env, monkeypatch):
     monkeypatch.setenv("GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD", "1")
     import admin as adminmod
     adminmod = importlib.reload(adminmod)
-    assert not adminmod.ACCESS_SKIP_PASSWORD
+    assert not adminmod.skip_password()
+
+
+def test_logout_through_access_ends_access_session(access, monkeypatch):
+    adminmod, token, remote, local, _ = access
+    monkeypatch.setattr(adminmod, "ACCESS_SKIP_PASSWORD_DEFAULT", True)
+    c = remote(token())
+    c.get("/login")
+    csrf = re.search(r"name=csrf value='([^']+)'", c.get("/").text).group(1)
+    r = c.post("/logout", data={"csrf": csrf})
+    assert r.headers["location"] == "/cdn-cgi/access/logout"
+    # locally, logout goes back to the password page
+    csrf = login(local)
+    assert local.post("/logout", data={"csrf": csrf}).headers["location"] == "/login"
+
+
+def test_password_setting_in_panel(access):
+    adminmod, token, remote, local, _ = access
+    c = remote(token())
+    c.post("/login", data={"password": PASSWORD})
+    page = c.get("/settings").text
+    csrf = re.search(r"name=csrf value='([^']+)'", page).group(1)
+    assert "改为不需要密码" in page
+    c.post("/do", data={"csrf": csrf, "op": "setting", "key": "access_skip_password", "value": "1"})
+    assert adminmod.skip_password()
+    d = remote(token())
+    assert d.get("/login").headers["location"] == "/"          # straight in
+    assert "type=password" in local.get("/login").text           # SSH still asks
+    c.post("/do", data={"csrf": csrf, "op": "setting", "key": "access_skip_password", "value": "0"})
+    assert not adminmod.skip_password()
+    assert "type=password" in remote(token()).get("/login").text
+    c.post("/do", data={"csrf": csrf, "op": "setting", "key": "nope", "value": "1"})
+    assert "未知设置" in c.get("/settings").text
+    assert "设置" in c.get("/log").text
+
+
+def test_broad_keys_not_on_binding_page(env):
+    _, adm, _, _ = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    page = adm.get("/secrets").text
+    assert "不在下表中：chat" in page
+    assert "value='chat'" not in page and "value='muse'" in page
+    assert "chat · by-uuid" not in page
