@@ -10,4 +10,8 @@ ingress:
   - hostname: gateway.example.com
     path: ^/(health|v1/.*)$
     service: http://127.0.0.1:8080
+  # Admin panel: only after a Cloudflare Access application (Google login)
+  # protects this hostname, and GATEWAY_ADMIN_ACCESS_* are set on the VM.
+  - hostname: bw-admin.example.com
+    service: http://127.0.0.1:8081
   - service: http_status:404

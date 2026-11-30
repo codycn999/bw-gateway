@@ -20,6 +20,8 @@ from bitwarden_sdk import BitwardenClient, ClientSettings, DeviceType
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+import grants
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bw-gateway")
 
@@ -287,6 +289,7 @@ LIMITER = RateLimiter(
     block_seconds=_int(_cfg, "GATEWAY_AUTH_BLOCK_SECONDS", 900),
 )
 VAULT = Vault(index_ttl=_int(_cfg, "GATEWAY_INDEX_TTL", 60))
+GRANTS = grants.GrantStore(_cfg.get("GATEWAY_GRANTS_FILE", grants.GRANTS_FILE_DEFAULT))
 TRUSTED_PROXIES = {
     p.strip() for p in _cfg.get("GATEWAY_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if p.strip()
 }
@@ -338,6 +341,11 @@ def authenticate(request: Request) -> Agent:
         for known, a in AGENTS.items():
             if hmac.compare_digest(known, digest):
                 agent = a
+        for known, name in grants.panel_keys(GRANTS.data()).items():
+            if hmac.compare_digest(known, digest):
+                agent = Agent(name, [])
+        if agent is not None:
+            agent = with_grants(agent)
     if agent is None:
         LIMITER.record_failure(ip)
         log.info("auth failed ip=%s path=%s", ip, request.url.path)
@@ -348,6 +356,20 @@ def authenticate(request: Request) -> Agent:
     request.state.agent = agent.name
     request.state.ip = ip
     return agent
+
+
+def with_grants(agent: Agent) -> Optional[Agent]:
+    """Add the uuids bound to this agent in the admin panel. None when the
+    panel has disabled the agent (its key then fails like a wrong one)."""
+    entry = grants.agent_entry(GRANTS.data(), agent.name)
+    if not entry:
+        return agent
+    if entry.get("disabled"):
+        return None
+    extra = []
+    for target, g in sorted(entry.get("grants", {}).items()):
+        extra.append(("project:" if g.get("kind") == "project" else "id:") + target)
+    return Agent(agent.name, agent.patterns + extra)
 
 
 def visible(agent: Agent) -> List[dict]:
@@ -402,8 +424,9 @@ HELP = """# bw-gateway 使用说明
   curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/projects/<项目UUID>/secrets
 - 多个机密（JSON {{"secrets":{{"<UUID>":"<值>"}},"missing":[...]}}，最多 50 个）：
   curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" -H "Content-Type: application/json" -d '{{"names":["<UUID1>","<UUID2>"]}}' {base}/v1/secrets/batch
-- 列出 key 已绑定的机密名字（不含值）：GET {base}/v1/secrets
-- 确认 key 可用：GET {base}/v1/whoami
+- 列出这把 key 现在能读的机密（名字和 UUID，不含值）：GET {base}/v1/secrets
+  用户没给 UUID、或不确定有没有权限时，先调这个。管理员在面板里绑定或解绑后立即生效。
+- 确认 key 可用、查看绑定规则：GET {base}/v1/whoami
 
 ## 返回码
 
@@ -447,7 +470,7 @@ def health():
         "token_configured": not _is_placeholder(cur.get("BWS_ACCESS_TOKEN", "")),
         "org_configured": not _is_placeholder(cur.get("BWS_ORGANIZATION_ID", "")),
         "logged_in": VAULT.logged_in,
-        "agents": len(AGENTS),
+        "agents": len(set(a.name for a in AGENTS.values()) | set(grants.panel_keys(GRANTS.data()).values())),
     }
 
 

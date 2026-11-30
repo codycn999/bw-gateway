@@ -52,8 +52,9 @@ The old `GET /secrets` (every secret at once) and `GET /projects` are gone.
 
 ## Agent keys
 
-Each agent has its own key, limited to the secrets it needs. Revoking one
-agent means deleting its line.
+Each agent has its own key, limited to the secrets it needs. The easiest way
+to manage them is the [admin panel](#admin-panel-grant-and-revoke-uuids); keys can also
+live in `/etc/bw-gateway/env`, where revoking one agent means deleting its line.
 
 ```bash
 python3 scripts/new-agent-key.py cody 'OPENAI_*,GITHUB_TOKEN'
@@ -79,6 +80,67 @@ uuids, `project:<uuid>`, or `by-uuid`. Then `sudo systemctl restart bw-gateway`;
 The old shared `GATEWAY_API_KEY` still works as a full-access key named
 `legacy`, so existing callers keep working during the move. Remove it once
 every agent has its own key.
+
+## Admin panel (grant and revoke uuids)
+
+`admin.py` is a small web panel for the owner: create agent keys, bind secret
+or project uuids to them, unbind, move a binding to another agent, disable a
+key. It runs as its own service, `bw-gateway-admin`, on `127.0.0.1:8081`.
+The Cloudflare tunnel does not route it, it refuses any request that did not
+come straight from loopback (proxy headers, a foreign `Host`), and it needs
+the admin password. It never shows a secret value.
+
+Bindings and panel-created keys (hash only) live in
+`/var/lib/bw-gateway/grants.json`. The gateway re-reads that file whenever it
+changes, so every change applies to the next request without a restart. A
+panel binding is added to the key's own rules: `GET /v1/secrets` and
+`/v1/whoami` show the agent what it can read right now. Keys from
+`/etc/bw-gateway/env` show up in the panel too; you can bind uuids to them and
+disable them there, but rotating or deleting them still means editing the
+file. A `by-uuid` key reads any uuid it is given, so bindings do not limit it;
+to tighten one, create a new panel key, bind its uuids, hand it over and
+disable the old key.
+
+One-time setup on the VM:
+
+```bash
+python3 /opt/bw-gateway/scripts/admin-password.py | sudo tee -a /etc/bw-gateway/env >/dev/null
+sudo cp /opt/bw-gateway/bw-gateway-admin.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now bw-gateway-admin
+# and add `systemctl restart bw-gateway-admin` to /usr/local/bin/bw-gateway-deploy
+```
+
+Open it from your own computer through SSH:
+
+```bash
+gcloud compute ssh <vm> -- -N -L 8081:127.0.0.1:8081    # or: ssh -N -L 8081:127.0.0.1:8081 <you>@<vm>
+# then browse to http://127.0.0.1:8081
+```
+
+Agents' SSH keys that are limited to `permitopen="127.0.0.1:8080"` cannot
+reach the panel.
+
+### Optional: open the panel from a browser with Google login
+
+Put the panel on its own hostname in the Cloudflare tunnel
+(`bw-admin.<domain>` → `http://localhost:8081`) and protect that hostname with
+a Cloudflare Access application that uses Google as its login method and
+allows only your email. Then set on the VM:
+
+```bash
+GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com
+GATEWAY_ADMIN_ACCESS_AUD=<Application Audience (AUD) tag>
+GATEWAY_ADMIN_ALLOWED_EMAILS=you@gmail.com
+```
+
+With these set, the panel accepts a request that came through the tunnel only
+if its `Cf-Access-Jwt-Assertion` is signed by your team (keys from
+`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`), is for this
+application's AUD, is unexpired and names an allowed email. So a tunnel route
+without Access, or someone else's Access app, still gets 403. The admin
+password is still required, and a session only works for the identity
+(or the local connection) it was opened from. Without these settings, every
+proxied request gets 403 and the SSH port-forward is the only way in.
 
 ## Limits and logging
 
