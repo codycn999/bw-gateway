@@ -323,3 +323,13 @@ def test_access_off_refuses_tunnel(env):
     _, adm, adminmod, _ = env
     assert not adminmod.ACCESS_ON
     assert adm.get("/login", headers={"cf-access-jwt-assertion": "x", "cf-ray": "y"}).status_code == 403
+
+
+def test_referrer_policy_keeps_origin_on_posts(env):
+    # "no-referrer" makes browsers send "Origin: null" on form posts, which the
+    # origin check refuses; same-origin keeps the real origin.
+    _, adm, _, _ = env
+    assert adm.get("/login").headers["referrer-policy"] == "same-origin"
+    r = adm.post("/login", data={"password": PASSWORD}, headers={"origin": LOCAL})
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    assert adm.post("/login", data={"password": PASSWORD}, headers={"origin": "null"}).status_code == 403

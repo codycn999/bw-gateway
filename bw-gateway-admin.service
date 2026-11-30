@@ -9,7 +9,9 @@ User=bw-gateway
 Group=bw-gateway
 WorkingDirectory=/opt/bw-gateway
 EnvironmentFile=/etc/bw-gateway/env
-ExecStart=/opt/bw-gateway/venv/bin/uvicorn admin:app --host 127.0.0.1 --port 8081
+# --no-proxy-headers: keep the real peer (cloudflared on 127.0.0.1) instead of
+# the X-Forwarded-For address, so the loopback check and Access check work.
+ExecStart=/opt/bw-gateway/venv/bin/uvicorn admin:app --host 127.0.0.1 --port 8081 --no-proxy-headers
 Restart=on-failure
 RestartSec=5s
 Environment=PYTHONUNBUFFERED=1
