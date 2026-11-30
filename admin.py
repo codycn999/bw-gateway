@@ -162,12 +162,15 @@ async def guard(request: Request, call_next):
     if request.method == "POST":
         origin = request.headers.get("origin")
         if origin and origin not in ("http://" + host, "https://" + host):
+            log.warning("admin refused cross-origin post origin=%s host=%s", origin[:80], host[:80])
             return PlainTextResponse("forbidden: cross-origin request", status_code=403)
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
+    # same-origin, not no-referrer: with no-referrer browsers send "Origin: null"
+    # on form posts, which the origin check above would refuse.
+    response.headers["Referrer-Policy"] = "same-origin"
     response.headers["Content-Security-Policy"] = (
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
         "frame-ancestors 'none'; base-uri 'none'")
