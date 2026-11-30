@@ -42,6 +42,9 @@ ACCESS_TEAM = ACCESS_TEAM.replace("https://", "").replace("http://", "").strip("
 ACCESS_AUD = _cfg.get("GATEWAY_ADMIN_ACCESS_AUD", "").strip()
 ACCESS_EMAILS = {e.strip().lower() for e in _cfg.get("GATEWAY_ADMIN_ALLOWED_EMAILS", "").split(",") if e.strip()}
 ACCESS_ON = bool(ACCESS_TEAM and ACCESS_AUD and ACCESS_EMAILS)
+# Opt-in: a verified Access login (allowed Google account) is enough, no admin
+# password. Loopback / SSH access still needs the password.
+ACCESS_SKIP_PASSWORD = ACCESS_ON and _cfg.get("GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD", "").lower() in ("1", "true", "yes")
 if any((ACCESS_TEAM, ACCESS_AUD, ACCESS_EMAILS)) and not ACCESS_ON:
     log.error("admin: GATEWAY_ADMIN_ACCESS_TEAM_DOMAIN, GATEWAY_ADMIN_ACCESS_AUD and "
               "GATEWAY_ADMIN_ALLOWED_EMAILS must all be set; remote access stays off")
@@ -389,6 +392,9 @@ def status_tags(a: dict) -> str:
 def login_form(request: Request):
     if session_of(request):
         return RedirectResponse("/", status_code=303)
+    email = getattr(request.state, "email", None)
+    if email and ACCESS_SKIP_PASSWORD:
+        return start_session(email)
     if not PASSWORD_HASH:
         body = ("<h1>还没有设置管理员密码</h1><div class=card><p>在 VM 上执行：</p><pre class=mono>"
                 "python3 /opt/bw-gateway/scripts/admin-password.py | sudo tee -a /etc/bw-gateway/env &gt;/dev/null\n"
@@ -412,9 +418,13 @@ async def login(request: Request):
         LOGIN_LIMITER.record_failure("admin")
         log.warning("admin login failed")
         return RedirectResponse("/login?m=" + quote("密码不对"), status_code=303)
-    email = getattr(request.state, "email", None)
+    return start_session(getattr(request.state, "email", None))
+
+
+def start_session(email: Optional[str]) -> RedirectResponse:
     token = SESSIONS.create(email)
-    log.info("admin login ok via=%s", ("cloudflare-access " + email) if email else "local")
+    log.info("admin login ok via=%s by=%s", ("cloudflare-access " + email) if email else "local",
+             "access-only" if email and ACCESS_SKIP_PASSWORD else "password")
     r = RedirectResponse("/", status_code=303)
     r.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/", max_age=SESSION_MAX,
                  secure=bool(email))
@@ -696,4 +706,5 @@ async def do(request: Request):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "password_set": bool(PASSWORD_HASH), "cloudflare_access": ACCESS_ON}
+    return {"status": "ok", "password_set": bool(PASSWORD_HASH), "cloudflare_access": ACCESS_ON,
+            "access_skips_password": ACCESS_SKIP_PASSWORD}

@@ -333,3 +333,28 @@ def test_referrer_policy_keeps_origin_on_posts(env):
     r = adm.post("/login", data={"password": PASSWORD}, headers={"origin": LOCAL})
     assert r.status_code == 303 and r.headers["location"] == "/"
     assert adm.post("/login", data={"password": PASSWORD}, headers={"origin": "null"}).status_code == 403
+
+
+def test_access_can_skip_password(access, monkeypatch):
+    adminmod, token, remote, local, _ = access
+    # off by default: the password page shows
+    c = remote(token())
+    assert "type=password" in c.get("/login").text
+    monkeypatch.setattr(adminmod, "ACCESS_SKIP_PASSWORD", True)
+    r = c.get("/login")
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    assert c.get("/").status_code == 200
+    # a protected page sends a fresh visitor through /login and straight in
+    d = remote(token(email="second@example.com"))
+    assert d.get("/").headers["location"] == "/login"
+    assert d.get("/login").status_code == 303 and d.get("/").status_code == 200
+    # loopback still needs the password, and a bad token still gets 403
+    assert "type=password" in local.get("/login").text
+    assert remote(token(email="intruder@example.com")).get("/login").status_code == 403
+
+
+def test_skip_password_needs_access(env, monkeypatch):
+    monkeypatch.setenv("GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD", "1")
+    import admin as adminmod
+    adminmod = importlib.reload(adminmod)
+    assert not adminmod.ACCESS_SKIP_PASSWORD
