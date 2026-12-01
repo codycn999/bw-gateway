@@ -202,6 +202,25 @@ def rotate_key(d: dict, name: str, digest: str, key: str = "") -> None:
     _log(d, "rotate", name)
 
 
+def rename_agent(d: dict, name: str, new_name: str, env_names) -> str:
+    """Move a panel key and its complete grant record under a new name."""
+    new_name = check_name(new_name)
+    if name in env_names:
+        raise GrantError("这把 key 在配置文件里，只能在 VM 上修改名称")
+    e = _entry(d, name)
+    if not e.get("hash"):
+        raise GrantError("这把 key 在配置文件里，只能在 VM 上修改名称")
+    if new_name == name:
+        return new_name
+    if new_name in env_names:
+        raise GrantError("配置文件里已有同名 key：%s" % new_name)
+    if new_name in d["agents"]:
+        raise GrantError("已有同名网关 key：%s" % new_name)
+    d["agents"][new_name] = d["agents"].pop(name)
+    _log(d, "rename", new_name, name, "从 %s 改名为 %s" % (name, new_name))
+    return new_name
+
+
 def set_disabled(d: dict, name: str, disabled: bool, env_names) -> None:
     if name not in d.get("agents", {}) and name not in env_names:
         raise GrantError("没有这个网关 key：%s" % name)

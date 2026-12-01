@@ -322,15 +322,23 @@ def describe(target: str, index: List[dict], pnames: Dict[str, str]) -> Optional
 
 
 def secret_groups(index: List[dict]) -> Dict[str, List[dict]]:
-    """Use the literal first name segment, case-sensitive; empty means ungrouped."""
+    """Index every literal ancestor path; each group includes its descendants."""
     groups: Dict[str, List[dict]] = {}
     for sec in sorted(index, key=lambda x: (x["key"], x["id"])):
-        prefix, slash, _ = sec["key"].partition("/")
-        groups.setdefault(prefix if slash else "", []).append(sec)
+        parts = []
+        for part in sec["key"].split("/")[:-1]:
+            # Preserve literal names without inventing groups for empty segments.
+            if not part:
+                break
+            parts.append(part)
+            groups.setdefault("/".join(parts), []).append(sec)
+        if not parts:
+            groups.setdefault("", []).append(sec)
     return dict(sorted(groups.items(), key=lambda item: (item[0] == "", item[0])))
 
 
-GROUP_HELP = ("整组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
+GROUP_HELP = ("可在任意层级整组绑定或解绑；父组包含所有下级子组，子组仅操作自身范围。"
+              "整组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
               "整组解绑仅移除本组的机密 UUID 绑定；项目绑定、配置规则和 by-uuid 权限仍可能允许读取。")
 
 
@@ -365,6 +373,38 @@ def group_actions(s: dict, prefix: str, members: List[dict], agents: List[dict],
                       % (csrf_field(s), op, esc(prefix), esc(back), label, options,
                          "primary" if bind else "danger", label))
     return forms or "<span class=mute>暂无可操作的网关 key</span>"
+
+
+def secret_group_sections(s: dict, groups: Dict[str, List[dict]], agents: List[dict], back: str,
+                          render_members=None, fixed_agent: bool = False) -> str:
+    """Render nested, independently actionable groups, listing each secret once."""
+    children: Dict[Optional[str], List[str]] = {}
+    for prefix in groups:
+        parent = prefix.rpartition("/")[0] if "/" in prefix else None
+        children.setdefault(parent, []).append(prefix)
+
+    def render(prefix: str) -> str:
+        members = groups[prefix]
+        subgroups = children.get(prefix, [])
+        count = "%d 个机密%s" % (len(members), " · 含子组" if subgroups else "")
+        if fixed_agent:
+            count += " · 已绑定 %d/%d" % (direct_group_count(agents[0], members), len(members))
+        content = ""
+        if render_members is not None:
+            child_ids = {sec["id"] for child in subgroups for sec in groups[child]}
+            direct = [sec for sec in members if sec["id"] not in child_ids]
+            if direct:
+                content = render_members(direct)
+        if subgroups:
+            content += "<div class=group-children>%s</div>" % "".join(render(child) for child in subgroups)
+        label = prefix + "/" if prefix else "未分组"
+        return ("<details class='card table-card secret-group' aria-label='%s' open>"
+                "<summary class=group-heading><span class=group-title>%s</span> <span class=mute>%s</span></summary>"
+                "<div class=group-tools>%s</div>%s</details>"
+                % (esc(label), esc(label), count,
+                   group_actions(s, prefix, members, agents, back, fixed_agent=fixed_agent), content))
+
+    return "".join(render(prefix) for prefix in children.get(None, []))
 
 
 def fmt_time(iso: str) -> str:
@@ -441,12 +481,14 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
 .settings-section{max-width:900px}.settings-section>h2{margin-top:0}.appearance{display:flex;gap:28px;align-items:center;flex-wrap:wrap}.appearance-controls{flex:1;min-width:200px}.appearance-controls h3{font-size:16px;font-weight:550;margin:0 0 6px}.color-input{width:64px;height:44px;padding:4px;cursor:pointer;min-width:0}.color-form{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.color-form label{font-size:14px;color:var(--mute)}.theme-sample{width:220px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:16px;flex-shrink:0}.sample-bar{display:flex;gap:4px;padding-bottom:14px;border-bottom:1px solid var(--line)}.sample-bar i{display:block;width:5px;height:5px;border-radius:50%;background:var(--mute)}.sample-content{display:flex;gap:12px;padding-top:14px}.sample-nav{width:30px;border-radius:4px;background:color-mix(in srgb,var(--acc) 20%,var(--bg));border-left:2px solid var(--acc-text)}.sample-main{flex:1}.sample-main b{font-size:13px;display:block;margin-bottom:10px}.sample-main span{display:block;width:70px;padding:5px 8px;font-size:12px;text-align:center;background:var(--acc);color:var(--acc-ink);border-radius:5px}.color-details{border-top:1px solid var(--line);padding-top:18px;margin-top:22px}.color-details summary{cursor:pointer;color:var(--mute);font-size:14px}.color-details form{margin-top:14px}.reset{margin-top:18px}.reset button{font-size:13px;min-height:34px;padding:5px 10px;background:transparent}.empty{padding:38px 20px;text-align:center;color:var(--mute)}
 .login-shell{min-height:100vh;display:grid;place-items:center;padding:30px 20px;background:radial-gradient(ellipse at 50% 0%,#27292d,transparent 65%)}.login-main{max-width:460px;width:100%;padding:0}.login-main .brand{justify-content:center;padding:0 0 36px}.login-main .card{padding:32px;margin:0}.login-main h1{font-size:24px}.login-main form{display:grid;gap:18px;margin-top:26px}.login-main input{width:100%;min-width:0}.login-main .helper{margin-top:8px}.login-foot{text-align:center;font-size:12px;color:var(--mute);margin-top:24px}
 .view-switch{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px}.group-tools{padding:0 16px 12px;border-bottom:1px solid var(--line)}.secret-group .card-head h2{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.secret-group .group-tools .inline{max-width:100%}.secret-group select{min-width:190px}
+.group-heading{cursor:pointer;padding:12px 16px;overflow-wrap:anywhere}.group-heading::marker{color:var(--acc-text)}.group-title{font:600 16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.group-heading .mute{font-size:13px;margin-left:8px}.group-children{margin:12px 12px 12px 20px;padding-left:12px;border-left:2px solid var(--line)}.group-children>.secret-group{margin:10px 0}.secret-group[open]>.group-heading{padding-bottom:10px}.group-members{overflow-x:auto}
 @media(max-width:760px){.group-tools{padding:0 18px 16px}.group-tools .inline{display:flex;margin:8px 0}.group-tools select{flex:1;min-width:0}.group-tools button{min-width:90px}.view-switch .button{flex:1;font-size:13px}.secret-group .card-head h2{font-size:17px}}
 @media(min-width:1600px){main{padding-top:24px}}
 @media(max-width:1100px){.sidebar{width:196px;padding-left:12px;padding-right:12px}.workspace{margin-left:196px}main{padding:22px 20px 40px}.topbar{padding:0 24px}.stats{gap:10px}.stat{padding:12px}.stat.highlight{padding-top:11px}.stat small{display:none}}
 @media(max-width:760px){.sidebar{position:static;width:auto;padding:12px 14px 10px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0 0 12px}.brand small{display:none}.brand-mark{width:28px;height:32px;font-size:16px}.brand b{font-size:16px}.nav-caption,.sidebar-foot{display:none}.sidebar nav{display:flex;gap:5px;overflow-x:auto}.nav-link{padding:9px 11px;white-space:nowrap;gap:7px;font-size:14px}.nav-link .icon{width:16px;height:16px}.workspace{margin-left:0}.topbar{height:50px;padding:0 16px}main{padding:18px 14px 32px}h1{font-size:24px}.stats{grid-template-columns:repeat(2,minmax(0,1fr));margin:14px 0}.stat{padding:12px}.stat.highlight{padding-top:11px}.stat strong{font-size:24px}.card{padding:18px}.table-card{padding:0}.table-card .card-head{padding:18px 18px 0}input[type=text],input[type=password]{min-width:0}.row>input,.row>select,.row>label.field{width:100%;flex-basis:100%}.row>button{width:100%}.card-head{flex-wrap:wrap}.card-head .mute{font-size:12px}.theme-sample{width:100%;max-width:280px}.appearance{gap:22px}th,td{padding:14px 12px}td:first-child,th:first-child{padding-left:18px}td:last-child,th:last-child{padding-right:18px}.table-card table{min-width:580px}.breadcrumb{font-size:13px}.login-main .card{padding:26px}.login-main{padding:0}}
 .key-tools{max-width:100%;gap:6px}.key-tools .key-value{flex:1 1 280px;min-width:0;width:100%;font-size:14px}.key-tools .key-value[hidden]{display:none}.copy-status{font-size:13px;overflow-wrap:anywhere}button:disabled{opacity:.65;cursor:wait}
 @media(max-width:760px){.key-tools button{min-height:40px}.card{padding:14px}.group-tools{padding:0 14px 10px}.card.table-card{padding:0}.table-card .card-head{padding:12px 14px 0}td:first-child,th:first-child{padding-left:14px}td:last-child,th:last-child{padding-right:14px}}
+@media(max-width:760px){.group-heading{padding:12px 14px}.group-heading .mute{display:block;margin:4px 0 0 16px}.group-children{margin:8px 6px 8px 8px;padding-left:6px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 """
 
@@ -641,7 +683,7 @@ def overview(request: Request):
             "<div class=card><h2>新建网关 key</h2><p class=helper>为新的使用方分配独立凭证，按需开放访问权限。</p>"
             "<form method=post action='/do' class='row create-form'>%s"
             "<input type=hidden name=op value=create>"
-            "<label class=field>Key 名称<input type=text name=name placeholder='例如 muse 或 production-ci' required pattern='[a-z0-9][a-z0-9_-]{0,39}' maxlength=40></label>"
+            "<label class=field>Key 名称<input type=text name=name placeholder='例如 muse 或 production-ci' required pattern='[a-z0-9][a-z0-9_\\-]{0,39}' maxlength=40></label>"
             "<label class=field>备注（可选）<input type=text name=note placeholder='用途或负责人' maxlength=200></label>"
             "<button class=primary>生成 key</button></form>"
             "<p class=helper>新 key 默认没有读取权限，生成后需绑定 UUID。凭证会保存，可随时在面板复制。</p></div>"
@@ -712,32 +754,35 @@ def agent_page(name: str, request: Request):
                  % (csrf_field(s), esc(name), esc(back), esc(a["note"])))
     env_info = ""
     credential = ""
+    rename_form = ""
     if a["source"] == "panel":
         credential = (key_controls(s, name, detail=True) if a["copyable"] else
                       "<p class=helper>旧 key 仅保存了哈希，无法恢复原值。点击「更换 key」后即可随时复制，已有授权会保留。</p>")
+        rename_form = ("<form method=post action='/do' class=row>%s<input type=hidden name=op value=rename>"
+                       "<input type=hidden name=agent value='%s'><input type=hidden name=back value='%s'>"
+                       "<label class=field>Key 名称<input type=text name=new_name value='%s' required "
+                       "pattern='[a-z0-9][a-z0-9_\\-]{0,39}' maxlength=40></label><button>修改名称</button></form>"
+                       "<p class=helper>修改名称立即生效，密钥值和已有授权保持不变。"
+                       "名称可使用小写字母、数字、_ 和 -，以字母或数字开头，最长 40 个字符。</p>"
+                       % (csrf_field(s), esc(name), esc(back), esc(name)))
     if a["source"] == "env":
         env_info = ("<p class=mute>这把 key 写在 <code>/etc/bw-gateway/env</code>，规则：<code>%s</code>。"
-                    "面板绑定会叠加在规则之上；更换或删除 key 需要在 VM 上改配置文件。</p>"
+                    "面板绑定会叠加在规则之上；修改名称、更换或删除 key 需要在 VM 上改配置文件。</p>"
                     % esc(", ".join(a["patterns"]) or "（空）"))
         if gw.BY_UUID in a["patterns"]:
             env_info += ("<p class=warn>这把 key 是 by-uuid：拿到任何 UUID 都能读，下面的绑定只是记录，不构成限制。</p>")
 
     body = ("<p class=helper><a href='/'>全部网关 key</a> / 授权详情</p><h1>%s %s</h1>%s"
-            "<div class=card>%s%s<div class=row style='margin-top:10px'>%s</div></div>"
+            "<div class=card>%s%s%s<div class=row style='margin-top:10px'>%s</div></div>"
             "<h2>已绑定（%d）</h2><div class='card table-card'><table><tr><th>类型</th><th>名字 / UUID</th><th>绑定时间</th>"
             "<th>操作</th></tr>%s</table></div>"
             "<h2>绑定新的 UUID</h2><div class=card>%s<p class=mute>绑定项目时，这把 key 能读项目里现在和以后的所有机密。"
             "改动立即生效，持有这把 key 的一方可用 <code>GET /v1/secrets</code> 查看它能读什么。</p></div>"
-            % (esc(name), status_tags(a), env_info, credential, note_form, actions, len(a["grants"]), grows, picker))
+            % (esc(name), status_tags(a), env_info, credential, rename_form, note_form, actions, len(a["grants"]), grows, picker))
     if index is not None and not reads_everything(a):
-        group_rows = "".join(
-            "<tr><td><b>%s</b></td><td>%d / %d</td><td>%s</td></tr>" % (
-                esc(prefix + "/" if prefix else "未分组"), direct_group_count(a, members), len(members),
-                group_actions(s, prefix, members, [a], back, fixed_agent=True))
-            for prefix, members in secret_groups(index).items())
-        body += ("<h2>按名称分组授权</h2><p class=helper>%s</p><div class='card table-card'><table>"
-                 "<tr><th>名称前缀</th><th>已绑定 / 机密数</th><th>分组操作</th></tr>%s</table></div>"
-                 % (GROUP_HELP, group_rows or "<tr><td colspan=3 class=mute>暂无可见机密</td></tr>"))
+        sections = secret_group_sections(s, secret_groups(index), [a], back, fixed_agent=True)
+        body += ("<h2>按名称分组授权</h2><p class=helper>%s</p>%s"
+                 % (GROUP_HELP, sections or "<div class='card empty'>暂无可见机密</div>"))
     return HTMLResponse(page(name, body, s))
 
 
@@ -789,18 +834,16 @@ def by_secret(request: Request):
             % ("" if by_project else "primary", "" if by_project else ' aria-current="page"',
                "primary" if by_project else "", ' aria-current="page"' if by_project else ""))
     if not by_project:
-        body += ("<p class=helper>按机密名称中第一个 <code>/</code> 前的部分分组，精确区分大小写；无前缀的归入“未分组”。"
+        body += ("<p class=helper>按机密名称中的 <code>/</code> 逐层分组，精确区分大小写；无前缀的归入“未分组”。"
+                 "例如 <code>A/B/S</code> 可选择 <code>A/</code> 大组或 <code>A/B/</code> 子组绑定。点击组名展开或收起。"
                  "下拉框中的已绑定数量仅统计机密 UUID 绑定。</p><p class=helper>%s</p>" % GROUP_HELP)
     if broad:
         body += ("<div class=flash>不在下表中：%s。它们是 by-uuid 或全部机密的 key，能读所有机密，不按 UUID 绑定。"
                  "</div>" % esc("、".join(broad)))
     if not groups:
         body += "<div class='card empty'>暂无可见机密。请确认 Bitwarden 机器账户已获得项目访问权限。</div>"
-    for group, members in groups.items():
-        if by_project:
-            title = ("项目 %s <span class='mono mute'>%s</span>" % (esc(pnames.get(group, "")), esc(group))) if group else "不在项目里的机密"
-        else:
-            title = esc(group + "/" if group else "未分组")
+
+    def member_table(members: List[dict]) -> str:
         rows = ""
         for sec in sorted(members, key=lambda x: (x["key"], x["id"])):
             grant_form = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
@@ -811,17 +854,24 @@ def by_secret(request: Request):
             rows += ("<tr><td><b>%s</b><div class='mono mute'>%s</div><div class=mute>项目：%s</div></td>"
                      "<td>%s</td><td>%s</td></tr>"
                      % (esc(sec["key"]), esc(sec["id"]), esc(projects), readers(sec), grant_form))
+        return ("<div class=group-members><table><tr><th>机密 / 所属项目</th><th>能读的网关 key</th>"
+                "<th>单项操作</th></tr>%s</table></div>" % rows)
+
+    if not by_project:
+        body += secret_group_sections(s, groups, every_agent, back, render_members=member_table)
+        return HTMLResponse(page("按机密查看", body, s))
+
+    for group, members in groups.items():
+        title = ("项目 %s <span class='mono mute'>%s</span>" % (esc(pnames.get(group, "")), esc(group))) if group else "不在项目里的机密"
         actions = ""
-        if not by_project:
-            actions = group_actions(s, group, members, every_agent, back)
-        elif group:
+        if group:
             actions = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
                        "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
                        "%s<button>整个项目绑定给</button></form>" % (csrf_field(s), esc(group), esc(back), agent_select("agent")))
         body += ("<section class='card table-card secret-group' aria-label='%s'><div class=card-head><h2>%s</h2>"
                  "<span class=mute>%d 个机密</span></div><div class=group-tools>%s</div>"
-                 "<table><tr><th>机密 / 所属项目</th><th>能读的网关 key</th><th>单项操作</th></tr>%s</table></section>"
-                 % (esc(group or "未分组"), title, len(members), actions, rows))
+                 "%s</section>"
+                 % (esc(group or "未分组"), title, len(members), actions, member_table(members)))
     return HTMLResponse(page("按机密查看", body, s))
 
 
@@ -874,7 +924,7 @@ def settings_page(request: Request):
 
 ACTION_NAMES = {"grant_group": "分组绑定", "revoke_group": "分组解绑",
                 "setting": "设置","create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
-                "grant": "绑定", "revoke": "解绑", "move": "调换", "note": "备注"}
+                "grant": "绑定", "revoke": "解绑", "move": "调换", "note": "备注", "rename": "修改名称"}
 
 
 @app.get("/log", response_class=HTMLResponse)
@@ -969,6 +1019,10 @@ async def do(request: Request):
         elif op == "note":
             STORE.update(lambda d: G.set_note(d, name, f.get("note", "").strip()[:200], env))
             msg = "备注已保存"
+        elif op == "rename":
+            new_name = STORE.update(lambda d: G.rename_agent(d, name, f.get("new_name", ""), env))
+            msg = "已将 %s 改名为 %s，密钥和已有授权保持不变" % (name, new_name)
+            back = "/agent/" + quote(new_name)
         elif op == "delete":
             if f.get("confirm", "").strip().lower() != name:
                 raise G.GrantError("请输入 key 名字确认删除")

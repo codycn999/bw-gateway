@@ -156,15 +156,30 @@ the verified Google account alone opens the panel. Panel access then rests on
 that Google account (keep 2-step verification on) and on the Access policy.
 Loopback / SSH access still asks for the password.
 
+Panel-created keys can be renamed from **Key 名称 → 修改名称** on their detail
+page. Renaming preserves the credential, all UUID grants and their metadata,
+the key note, and disabled status. Clients keep using the same credential;
+`/v1/whoami` reports the new name. Names follow the creation rules and must
+not collide with another panel key or a configured key. The change is atomic
+and recorded with both names in the audit log; earlier log entries retain
+their original names. Keys defined in the environment file must be renamed
+in the server configuration.
+
 ### Group secrets by name prefix
 
-The **按机密查看** page defaults to groups based on the literal text before
-the first `/` in each secret name. For example, `github/token` and
-`github/ci/key` belong to `github/`. Matching is case-sensitive and exact:
-`GitHub/` and `github-prod/` are separate groups. Names without a prefix
+The **按机密查看** page defaults to a collapsible hierarchy using each `/`
+in a secret name. For example, `A/B/S` belongs to both `A/` and its child
+`A/B/`: either level can be bound independently. A parent group includes
+all descendants; selecting a child only affects that subtree. Each secret
+is listed once, in its deepest group. Matching is case-sensitive and uses
+complete path segments: `A/B2/` is separate from `A/B/`, and `GitHub/`
+is separate from `github/`. Names without a prefix
 (including names beginning with `/`) appear under **未分组**. Groups span
 Bitwarden projects; the original project view remains available under
 **按 Bitwarden 项目**.
+
+Empty path segments are not normalized: `A//S` remains in `A/` without
+creating an empty child group, and its original name is preserved.
 
 Choose a gateway key beside a group and select **整组绑定** or **整组解绑**.
 The key detail page offers the same actions under **按名称分组授权**.
@@ -172,7 +187,9 @@ Group operations atomically add or remove direct UUID bindings for the
 currently visible members. Existing bindings and their notes are preserved
 when binding again; newly added secrets require another group bind.
 Unbinding a group removes its direct secret bindings, including those
-originally added individually. Project bindings and environment rules remain
+originally added individually or through an ancestor group. For example,
+after binding `A/`, unbinding `A/B/` removes that subtree while keeping
+the other members of `A/` bound. Project bindings and environment rules remain
 in effect; the panel reports when these still allow access. Disabled keys
 can have their group bindings removed but cannot receive new group bindings.
 Both individual UUID changes and the group operation are recorded in the

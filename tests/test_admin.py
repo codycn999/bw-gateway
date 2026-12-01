@@ -210,6 +210,100 @@ def read_key(adm, csrf, name="muse", **kwargs):
                     headers={"accept": "application/json"}, **kwargs)
 
 
+def test_rename_keeps_credentials_grants_and_metadata(env):
+    gw, adm, adminmod, tmp = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="note", agent="muse", note="keep key note")
+    do(adm, csrf, op="grant", agent="muse", target=DB_ID, note="keep secret note")
+    do(adm, csrf, op="grant", agent="muse", target=PROJ, note="keep project note")
+    before = json.loads(json.dumps(adminmod.STORE.data()["agents"]["muse"]))
+    page = adm.get("/agent/muse").text
+    assert "name=new_name" in page and "修改名称" in page
+
+    r = do(adm, csrf, op="rename", agent="muse", new_name=" Production-CI ", back="/agent/muse")
+    assert r.status_code == 303 and r.headers["location"] == "/agent/production-ci"
+    state = adminmod.STORE.data()
+    assert "muse" not in state["agents"]
+    assert state["agents"]["production-ci"] == before
+    assert state["log"][-1]["action"] == "rename"
+    assert state["log"][-1]["agent"] == "production-ci"
+    assert state["log"][-1]["target"] == "muse"
+    assert any(e["action"] == "create" and e["agent"] == "muse" for e in state["log"])
+    assert adm.get("/agent/muse").status_code == 404
+    assert read_key(adm, csrf, "muse").status_code == 404
+    assert read_key(adm, csrf, "production-ci").json() == {"key": key}
+    assert gw.get("/v1/whoami", headers=bearer(key)).json()["agent"] == "production-ci"
+    assert gw.get("/v1/value/" + DB_ID, headers=bearer(key)).text == "db-pass"
+    assert gw.get("/v1/value/DB_USER", headers=bearer(key)).status_code == 200
+    for path in ("/", "/agent/production-ci", "/secrets", "/log"):
+        page = adm.get(path).text
+        assert "production-ci" in page and key not in page
+    assert "href='/agent/muse'" not in adm.get("/").text
+    assert G.GrantStore(str(tmp / "state" / "grants.json")).data()["agents"]["production-ci"] == before
+    do(adm, csrf, op="note", agent="production-ci", note="after rename")
+    assert adminmod.STORE.data()["agents"]["production-ci"]["note"] == "after rename"
+
+
+@pytest.mark.parametrize("new_name", ["", "../muse", "<script>", "x" * 41, "cody", "other", "orphan"])
+def test_rename_rejects_invalid_and_taken_names_atomically(env, new_name):
+    _, adm, adminmod, tmp = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    create(adm, csrf, "other")
+    adminmod.STORE.update(lambda d: G.set_note(d, "orphan", "removed env key", {"orphan"}))
+    before = (tmp / "state" / "grants.json").read_bytes()
+    do(adm, csrf, op="rename", agent="muse", new_name=new_name, back="/agent/muse")
+    assert (tmp / "state" / "grants.json").read_bytes() == before
+    assert "role='alert'" in adm.get("/agent/muse").text
+
+
+def test_rename_disabled_and_hash_only_keys(env):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant", agent="muse", target=DB_ID)
+    do(adm, csrf, op="disable", agent="muse")
+    do(adm, csrf, op="rename", agent="muse", new_name="renamed")
+    assert adminmod.STORE.data()["agents"]["renamed"]["disabled"]
+    assert gw.get("/v1/whoami", headers=bearer(key)).status_code == 401
+    do(adm, csrf, op="enable", agent="renamed")
+    assert gw.get("/v1/value/" + DB_ID, headers=bearer(key)).text == "db-pass"
+
+    old_key = "bwg_hash_only_for_rename"
+    adminmod.STORE.update(lambda d: G.create_agent(d, "legacy", hashlib.sha256(old_key.encode()).hexdigest(), "", set()))
+    do(adm, csrf, op="rename", agent="legacy", new_name="legacy-renamed")
+    assert read_key(adm, csrf, "legacy-renamed").status_code == 409
+    assert gw.get("/v1/whoami", headers=bearer(old_key)).json()["agent"] == "legacy-renamed"
+
+
+def test_rename_same_name_and_missing_or_env_keys(env):
+    _, adm, adminmod, tmp = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    before = (tmp / "state" / "grants.json").read_bytes()
+    do(adm, csrf, op="rename", agent="muse", new_name="MUSE")
+    assert (tmp / "state" / "grants.json").read_bytes() == before
+    for name in ("ghost", "cody"):
+        do(adm, csrf, op="rename", agent=name, new_name="renamed")
+        assert (tmp / "state" / "grants.json").read_bytes() == before
+    page = adm.get("/agent/cody").text
+    assert "name=new_name" not in page
+    assert "只能在 VM 上修改名称" in page
+
+
+def test_rename_requires_session_csrf_and_same_origin(env):
+    _, adm, _, tmp = env
+    fields = {"op": "rename", "agent": "muse", "new_name": "renamed"}
+    assert adm.post("/do", data=fields).status_code == 303
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    before = (tmp / "state" / "grants.json").read_bytes()
+    assert adm.post("/do", data=fields).status_code == 403
+    assert adm.post("/do", data=dict(fields, csrf=csrf), headers={"origin": "https://evil.example"}).status_code == 403
+    assert (tmp / "state" / "grants.json").read_bytes() == before
+
+
 def test_saved_key_available_after_reload_and_login(env):
     gw, adm, adminmod, tmp = env
     csrf = login(adm)
@@ -601,6 +695,7 @@ def named_groups(env, monkeypatch):
     monkeypatch.setitem(SECRETS, sid, SimpleNamespace(
         id=sid, key="ops/token", value="duplicate-group-value", note="", project_ids=[str(uuid.uuid4())]))
     members["ops"].add(str(sid))
+    members["ops/nested"] = {str(sid) for sid, sec in SECRETS.items() if sec.key == "ops/nested/password"}
     return members
 
 
@@ -619,6 +714,102 @@ def test_name_prefix_groups_and_project_view(env, named_groups):
     for secret in SECRETS.values():
         assert len(secret.value) < 4 or secret.value not in page
     assert not any(call in FakeSecrets.calls for call in ("get", "get_by_ids"))
+
+
+@pytest.fixture
+def nested_groups(env, monkeypatch):
+    names = ["A/B/S", "A/B/deep/token", "A/C/S", "A/direct", "A/B", "A/B2/S", "a/B/S", "PLAIN"]
+    ids = {}
+    for (sid, secret), name in zip(SECRETS.items(), names):
+        monkeypatch.setattr(secret, "key", name)
+        ids[name] = str(sid)
+    return ids
+
+
+def test_nested_group_tree_and_binding_controls(env, nested_groups):
+    from html.parser import HTMLParser
+
+    class Groups(HTMLParser):
+        def __init__(self, page):
+            super().__init__()
+            self.stack = []
+            self.parents = {}
+            self.prefixes = []
+            self.feed(page)
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "details":
+                label = attrs.get("aria-label")
+                if label:
+                    self.parents[label] = self.stack[-1] if self.stack else None
+                self.stack.append(label)
+            if tag == "input" and attrs.get("name") == "prefix":
+                self.prefixes.append((self.stack[-1], attrs["value"]))
+
+        def handle_endtag(self, tag):
+            if tag == "details":
+                self.stack.pop()
+
+    _, adm, _, _ = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    for path in ("/secrets", "/agent/muse"):
+        page = adm.get(path).text
+        tree = Groups(page)
+        assert tree.parents["A/"] is None
+        assert tree.parents["A/B/"] == "A/"
+        assert tree.parents["A/B/deep/"] == "A/B/"
+        assert tree.parents["A/C/"] == "A/"
+        assert tree.parents["A/B2/"] == "A/"
+        assert tree.parents["a/"] is None
+        assert tree.parents["a/B/"] == "a/"
+        assert ("A/", "A") in tree.prefixes
+        assert ("A/B/", "A/B") in tree.prefixes
+        assert ("A/B/deep/", "A/B/deep") in tree.prefixes
+    page = adm.get("/secrets").text
+    for name in nested_groups:
+        assert page.count("<b>%s</b>" % name) == 1
+    assert "6 个机密 · 含子组" in page
+    assert "已绑定 0/6" in adm.get("/agent/muse").text
+
+
+@pytest.mark.parametrize("prefix,names", [
+    ("A", ["A/B/S", "A/B/deep/token", "A/C/S", "A/direct", "A/B", "A/B2/S"]),
+    ("A/B", ["A/B/S", "A/B/deep/token"]),
+    ("A/B/deep", ["A/B/deep/token"]),
+])
+def test_bind_at_any_group_depth(env, nested_groups, prefix, names):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant_group", agent="muse", prefix=prefix)
+    expected = {nested_groups[name] for name in names}
+    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == expected
+    for sid in nested_groups.values():
+        assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == (200 if sid in expected else 404)
+
+
+def test_child_revoke_and_parent_rebind(env, nested_groups):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant_group", agent="muse", prefix="A")
+    original = dict(adminmod.STORE.data()["agents"]["muse"]["grants"])
+    do(adm, csrf, op="revoke_group", agent="muse", prefix="A/B")
+    removed = {nested_groups["A/B/S"], nested_groups["A/B/deep/token"]}
+    remaining = set(original) - removed
+    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == remaining
+    for sid in original:
+        assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == (200 if sid in remaining else 404)
+    page = adm.get("/agent/muse").text
+    assert "已绑定 4/6" in page and "已绑定 0/2" in page
+    do(adm, csrf, op="grant_group", agent="muse", prefix="A")
+    grants = adminmod.STORE.data()["agents"]["muse"]["grants"]
+    assert set(grants) == set(original)
+    assert all(grants[sid] == original[sid] for sid in remaining)
+    do(adm, csrf, op="revoke_group", agent="muse", prefix="A")
+    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
 
 
 def test_group_bind_is_exact_atomic_and_idempotent(env, named_groups, monkeypatch):
