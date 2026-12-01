@@ -170,12 +170,15 @@ async def guard(request: Request, call_next):
         return PlainTextResponse("forbidden: the admin panel answers on 127.0.0.1 (SSH port-forward)"
                                  + (" or through Cloudflare Access" if ACCESS_ON else ""), status_code=403)
     request.state.email = email
+    request.state.new_token = None
     if request.method == "POST":
         origin = request.headers.get("origin")
         if origin and origin not in ("http://" + host, "https://" + host):
             log.warning("admin refused cross-origin post origin=%s host=%s", origin[:80], host[:80])
             return PlainTextResponse("forbidden: cross-origin request", status_code=403)
     response = await call_next(request)
+    if getattr(request.state, "new_token", None):
+        set_session_cookie(response, request.state.new_token, secure=True)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -195,10 +198,29 @@ async def form(request: Request) -> Dict[str, str]:
 
 def session_of(request: Request) -> Optional[dict]:
     s = SESSIONS.get(request.cookies.get(COOKIE))
+    email = getattr(request.state, "email", None)
     # A session lives where it was opened: locally, or for one Access identity.
-    if s is not None and s.get("email") != getattr(request.state, "email", None):
-        return None
+    if s is not None and s.get("email") != email:
+        s = None
+    if s is None and email and skip_password():
+        # No password needed: open the session on this very request (the guard
+        # sets the cookie on its response), with no /login round trip that a
+        # withheld cookie could turn into a redirect loop.
+        token = getattr(request.state, "new_token", None)
+        if token is None:
+            token = SESSIONS.create(email)
+            request.state.new_token = token
+            log.info("admin login ok via=cloudflare-access %s by=access-only", email)
+        s = SESSIONS.get(token)
     return s
+
+
+def set_session_cookie(response: Response, token: str, secure: bool) -> None:
+    # Lax, not Strict: arriving from the Cloudflare Access login is a cross-site
+    # redirect chain, and Strict cookies are withheld for that whole chain.
+    # POSTs stay protected by the CSRF token, the Origin check, and Lax itself.
+    response.set_cookie(COOKIE, token, httponly=True, samesite="lax", path="/", max_age=SESSION_MAX,
+                        secure=secure)
 
 
 def require(request: Request, f: Optional[Dict[str, str]] = None) -> dict:
@@ -406,9 +428,6 @@ def status_tags(a: dict) -> str:
 def login_form(request: Request):
     if session_of(request):
         return RedirectResponse("/", status_code=303)
-    email = getattr(request.state, "email", None)
-    if email and skip_password():
-        return start_session(email)
     if not PASSWORD_HASH:
         body = ("<h1>还没有设置管理员密码</h1><div class=card><p>在 VM 上执行：</p><pre class=mono>"
                 "python3 /opt/bw-gateway/scripts/admin-password.py | sudo tee -a /etc/bw-gateway/env &gt;/dev/null\n"
@@ -440,12 +459,7 @@ def start_session(email: Optional[str]) -> RedirectResponse:
     log.info("admin login ok via=%s by=%s", ("cloudflare-access " + email) if email else "local",
              "access-only" if email and skip_password() else "password")
     r = RedirectResponse("/", status_code=303)
-    # Lax, not Strict: arriving from the Cloudflare Access login is a cross-site
-    # redirect chain, and Strict cookies are withheld for that whole chain, so
-    # /login -> / -> /login looped. POSTs stay protected by the CSRF token,
-    # the Origin check, and Lax itself (no cookie on cross-site POSTs).
-    r.set_cookie(COOKIE, token, httponly=True, samesite="lax", path="/", max_age=SESSION_MAX,
-                 secure=bool(email))
+    set_session_cookie(r, token, secure=bool(email))
     return r
 
 
@@ -650,6 +664,9 @@ def settings_page(request: Request):
     body = ("<h1>设置</h1><h2>Google 登录后的管理员密码</h2><div class=card><p>当前：%s</p>%s"
             "<p class=row>%s</p><p class=mute>关闭后，面板只靠 Google 账号和 Cloudflare Access 策略把关，"
             "请确保 Google 账号开启了两步验证。通过 SSH 打开面板时始终需要密码。改动立即生效。</p></div>"
+            "<h2>退出</h2><div class=card><p>右上角的“退出”会同时退出面板和 Cloudflare Access 的 Google 登录"
+            "（跳转到 <code>/cdn-cgi/access/logout</code>）。也可以直接打开 "
+            "<a href='/cdn-cgi/access/logout'>/cdn-cgi/access/logout</a>，只退出 Cloudflare 登录。</p></div>"
             % (state, warn, toggle))
     return HTMLResponse(page("设置", body, s))
 
