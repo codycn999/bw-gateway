@@ -142,7 +142,7 @@ def _entry(d: dict, name: str, create: bool = False) -> dict:
     agents = d.setdefault("agents", {})
     if name not in agents:
         if not create:
-            raise GrantError("没有这个 agent：%s" % name)
+            raise GrantError("没有这个网关 key：%s" % name)
         agents[name] = {"disabled": False, "note": "", "created": now_iso(), "grants": {}}
     agents[name].setdefault("grants", {})
     return agents[name]
@@ -166,7 +166,7 @@ def create_agent(d: dict, name: str, digest: str, note: str, env_names) -> None:
     if name in env_names:
         raise GrantError("配置文件里已有同名 key：%s" % name)
     if name in d.get("agents", {}):
-        raise GrantError("已有同名 agent：%s" % name)
+        raise GrantError("已有同名网关 key：%s" % name)
     if not HEX64_RE.match(digest):
         raise GrantError("bad digest")
     for other, a in d.get("agents", {}).items():
@@ -189,7 +189,7 @@ def rotate_key(d: dict, name: str, digest: str) -> None:
 
 def set_disabled(d: dict, name: str, disabled: bool, env_names) -> None:
     if name not in d.get("agents", {}) and name not in env_names:
-        raise GrantError("没有这个 agent：%s" % name)
+        raise GrantError("没有这个网关 key：%s" % name)
     e = _entry(d, name, create=True)
     e["disabled"] = bool(disabled)
     _log(d, "disable" if disabled else "enable", name)
@@ -197,7 +197,7 @@ def set_disabled(d: dict, name: str, disabled: bool, env_names) -> None:
 
 def set_note(d: dict, name: str, note: str, env_names) -> None:
     if name not in d.get("agents", {}) and name not in env_names:
-        raise GrantError("没有这个 agent：%s" % name)
+        raise GrantError("没有这个网关 key：%s" % name)
     _entry(d, name, create=True)["note"] = note
     _log(d, "note", name, detail=note)
 
@@ -211,7 +211,7 @@ def delete_agent(d: dict, name: str) -> None:
 
 def grant(d: dict, name: str, target: str, kind: str, label: str, note: str, env_names) -> None:
     if name not in d.get("agents", {}) and name not in env_names:
-        raise GrantError("没有这个 agent：%s" % name)
+        raise GrantError("没有这个网关 key：%s" % name)
     if kind not in ("secret", "project"):
         raise GrantError("bad kind")
     e = _entry(d, name, create=True)
@@ -232,9 +232,9 @@ def revoke(d: dict, name: str, target: str) -> None:
 def move(d: dict, src: str, dst: str, target: str, env_names) -> None:
     """Rebind: take the grant away from src and give it to dst, in one save."""
     if src == dst:
-        raise GrantError("源和目标是同一个 agent")
+        raise GrantError("源和目标是同一个网关 key")
     if dst not in d.get("agents", {}) and dst not in env_names:
-        raise GrantError("没有这个 agent：%s" % dst)
+        raise GrantError("没有这个网关 key：%s" % dst)
     s = _entry(d, src)
     g = s["grants"].get(target)
     if g is None:
