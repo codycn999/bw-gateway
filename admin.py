@@ -185,9 +185,13 @@ async def guard(request: Request, call_next):
     # same-origin, not no-referrer: with no-referrer browsers send "Origin: null"
     # on form posts, which the origin check above would refuse.
     response.headers["Referrer-Policy"] = "same-origin"
+    # Logout redirects /cdn-cgi/access/logout -> the team's Access domain.
+    # Chrome applies form-action to every redirect after a form post, so
+    # without the team domain the logout navigation is silently blocked.
+    form_action = "'self'" + (" https://" + ACCESS_TEAM if ACCESS_ON else "")
     response.headers["Content-Security-Policy"] = (
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
-        "frame-ancestors 'none'; base-uri 'none'")
+        "default-src 'none'; style-src 'unsafe-inline'; form-action %s; "
+        "frame-ancestors 'none'; base-uri 'none'" % form_action)
     return response
 
 
