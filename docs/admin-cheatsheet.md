@@ -16,8 +16,8 @@ gcloud compute ssh <VM名> -- -N -L 8081:127.0.0.1:8081
 
 Google 登录后是否还要输管理员密码，在面板的 **设置** 页切换，立即生效（env 里的 `GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD` 只是默认值）。关闭密码后只靠 Google 账号把关（务必开启两步验证）；SSH 方式始终要密码。退出时会同时退出 Cloudflare Access 登录。
 
-- **Agent 与授权**：所有 key；点名字进去绑定 / 解绑 / 调换 / 停用
-- **按机密查看**：每个机密现在被哪些 agent 能读
+- **网关 key 与授权**：所有网关 key；点名字进去绑定 / 解绑 / 调换 / 停用
+- **按机密查看**：每个机密现在能被哪些网关 key 读取
 - **操作记录**：谁在什么时候被绑了 / 解了什么
 
 第一次使用（只做一次）：
@@ -29,7 +29,7 @@ sudo nano /usr/local/bin/bw-gateway-deploy    # 在 systemctl restart bw-gateway
 ```
 改密码：先删掉旧行 `sudo sed -i '/^GATEWAY_ADMIN_PASSWORD_HASH=/d' /etc/bw-gateway/env`，再执行上面第一条，然后 `sudo systemctl restart bw-gateway-admin`。
 
-面板绑定存在 `/var/lib/bw-gateway/grants.json`（只有 key 的哈希，没有 key 和机密的值）。配置文件里的 key 也会出现在面板里，可以给它绑定 UUID、停用；但更换或删除它仍然要改配置文件。带 `by-uuid` 的 key 拿到任何 UUID 都能读，绑定对它不起限制作用：在面板里新建一把 key、绑定好 UUID 交给 agent，再把旧 key 停用。
+面板绑定存在 `/var/lib/bw-gateway/grants.json`（只有 key 的哈希，没有 key 和机密的值）。配置文件里的 key 也会出现在面板里，可以给它绑定 UUID、停用；但更换或删除它仍然要改配置文件。带 `by-uuid` 的 key 拿到任何 UUID 都能读，绑定对它不起限制作用：在面板里新建一把 key、绑定好 UUID 交给使用方，再把旧 key 停用。
 
 下面是不用面板时的命令行做法。
 
@@ -40,7 +40,7 @@ sudo nano /usr/local/bin/bw-gateway-deploy    # 在 systemctl restart bw-gateway
 sudo sed -E 's/=.*/=****/' /etc/bw-gateway/env
 ```
 
-列出所有 agent key 及其权限（隐藏哈希）：
+列出所有网关 key 及其权限（隐藏哈希）：
 ```
 sudo grep '^GATEWAY_KEY_' /etc/bw-gateway/env | sed -E 's/=[0-9a-f]{64}:/  ->  /'
 ```
@@ -51,14 +51,14 @@ sudo grep '^GATEWAY_KEY_' /etc/bw-gateway/env | sed -E 's/=[0-9a-f]{64}:/  ->  /
 sudo cat /etc/bw-gateway/env
 ```
 
-网关当前实际加载了哪些 key（以日志为准）：
+网关当前实际加载了哪些 key（以日志为准，日志里写作 agent key）：
 ```
 sudo journalctl -u bw-gateway --no-pager | grep 'agent key' | tail -1
 ```
 
 > 文件里只存 key 的哈希，**无法从中还原 key**。key 丢了就生成一把新的，删掉旧行。
 
-## 新增 agent key
+## 新增网关 key
 
 一条命令生成 key 并写入配置（屏幕上的 `bwg_...` 就是 key，只显示这一次）：
 ```
@@ -67,7 +67,7 @@ sudo systemctl restart bw-gateway
 ```
 权限部分可换成：`by-uuid`（给了 UUID 才能读）、`project:<项目UUID>`、`<机密UUID>,<机密UUID>`、机密名或通配符 `OPENAI_*`，多个用逗号分隔。
 
-## 吊销 / 更换 agent key
+## 吊销 / 更换网关 key
 
 吊销（把 `<名字>` 换成大写名字，例如 `MUSE_CODYCN999`）：
 ```

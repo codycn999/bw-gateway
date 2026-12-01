@@ -153,7 +153,7 @@ def test_grant_unknown_or_bad_uuid(env):
     page = flash(adm, "/agent/muse")
     assert "不是合法的 UUID" in page and "<script>" not in page
     do(adm, csrf, op="grant", agent="ghost", target=DB_ID)
-    assert "没有这个 agent" in flash(adm)
+    assert "没有这个网关 key" in flash(adm)
 
 
 def test_move_between_agents(env):

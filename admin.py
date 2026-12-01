@@ -373,7 +373,7 @@ button.danger{color:var(--bad);border-color:var(--bad)}
 def page(title: str, body: str, s: Optional[dict]) -> str:
     nav = ""
     if s is not None:
-        nav = ("<nav><a href='/'>Agent 与授权</a><a href='/secrets'>按机密查看</a><a href='/log'>操作记录</a><a href='/settings'>设置</a></nav>"
+        nav = ("<nav><a href='/'>网关 key 与授权</a><a href='/secrets'>按机密查看</a><a href='/log'>操作记录</a><a href='/settings'>设置</a></nav>"
                "<form method=post action='/logout'><input type=hidden name=csrf value='%s'>"
                "<button>退出</button></form>" % esc(s["csrf"]))
     flash = ""
@@ -408,7 +408,7 @@ def agent_select(name: str, exclude: str = "") -> str:
     opts = "".join("<option value='%s'>%s</option>" % (esc(a["name"]), esc(a["name"]))
                    for a in all_agents()
                    if a["name"] != exclude and not a["disabled"] and not reads_everything(a))
-    return "<select name='%s' required><option value=''>选择 agent</option>%s</select>" % (esc(name), opts)
+    return "<select name='%s' required><option value=''>选择网关 key</option>%s</select>" % (esc(name), opts)
 
 
 def status_tags(a: dict) -> str:
@@ -490,25 +490,25 @@ def overview(request: Request):
                  "<td>%d</td><td class=mono>%s</td></tr>"
                  % (quote(a["name"]), esc(a["name"]), esc(a["note"]), status_tags(a), n, esc(rule)))
     if not rows:
-        rows = "<tr><td colspan=4 class=mute>还没有 agent</td></tr>"
+        rows = "<tr><td colspan=4 class=mute>还没有网关 key</td></tr>"
     warn = ""
     if any(gw.BY_UUID in a["patterns"] and not a["disabled"] for a in agents):
         warn = ("<div class='flash'><b class=warn>提示：</b>带 by-uuid 的 key 拿到任何 UUID 都能读，面板里的绑定对它起不到限制作用。"
-                "要收紧，建议在面板里新建一把 key、绑定它需要的 UUID，交给 agent 后把旧 key 停用。</div>")
+                "要收紧，建议在面板里新建一把 key、绑定它需要的 UUID，交给使用方后，把旧 key 停用。</div>")
     orphan = ""
     if orphans():
         orphan = ("<div class=flash>配置文件里已删除、但面板里还留有授权的 key：%s</div>"
                   % esc(", ".join(orphans())))
-    body = ("<h1>Agent 与授权</h1>%s%s<div class=card><table><tr><th>Agent</th><th>状态</th><th>面板绑定</th>"
+    body = ("<h1>网关 key 与授权</h1>%s%s<div class=card><table><tr><th>网关 key</th><th>状态</th><th>面板绑定</th>"
             "<th>配置文件规则</th></tr>%s</table></div>"
-            "<h2>新建 agent key</h2><div class=card><form method=post action='/do' class=row>%s"
+            "<h2>新建网关 key</h2><div class=card><form method=post action='/do' class=row>%s"
             "<input type=hidden name=op value=create>"
             "<input type=text name=name placeholder='名字，如 muse' required pattern='[a-z0-9][a-z0-9_-]{0,39}'>"
             "<input type=text name=note placeholder='备注（可选）'>"
             "<button class=primary>生成 key</button></form>"
             "<p class=mute>新 key 默认什么都读不了，生成后到它的页面绑定 UUID。key 只显示一次。</p></div>"
             % (warn, orphan, rows, csrf_field(s)))
-    return HTMLResponse(page("Agent 与授权", body, s))
+    return HTMLResponse(page("网关 key 与授权", body, s))
 
 
 @app.get("/agent/{name}", response_class=HTMLResponse)
@@ -516,7 +516,7 @@ def agent_page(name: str, request: Request):
     s = require(request)
     a = next((x for x in all_agents() if x["name"] == name), None)
     if a is None:
-        raise HTTPException(status_code=404, detail="没有这个 agent：%s" % name)
+        raise HTTPException(status_code=404, detail="没有这个网关 key：%s" % name)
     back = "/agent/" + quote(name)
     index = vault_index()
     pnames = project_names() if index is not None else {}
@@ -580,12 +580,12 @@ def agent_page(name: str, request: Request):
         if gw.BY_UUID in a["patterns"]:
             env_info += ("<p class=warn>这把 key 是 by-uuid：拿到任何 UUID 都能读，下面的绑定只是记录，不构成限制。</p>")
 
-    body = ("<p><a href='/'>← 全部 agent</a></p><h1>%s %s</h1>%s"
+    body = ("<p><a href='/'>← 全部网关 key</a></p><h1>%s %s</h1>%s"
             "<div class=card>%s<div class=row style='margin-top:10px'>%s</div></div>"
             "<h2>已绑定（%d）</h2><div class=card><table><tr><th>类型</th><th>名字 / UUID</th><th>绑定时间</th>"
             "<th>操作</th></tr>%s</table></div>"
-            "<h2>绑定新的 UUID</h2><div class=card>%s<p class=mute>绑定项目时，agent 能读项目里现在和以后的所有机密。"
-            "改动立即生效，agent 可用 <code>GET /v1/secrets</code> 查看自己能读什么。</p></div>"
+            "<h2>绑定新的 UUID</h2><div class=card>%s<p class=mute>绑定项目时，这把 key 能读项目里现在和以后的所有机密。"
+            "改动立即生效，持有这把 key 的一方可用 <code>GET /v1/secrets</code> 查看它能读什么。</p></div>"
             % (esc(name), status_tags(a), env_info, note_form, actions, len(a["grants"]), grows, picker))
     return HTMLResponse(page(name, body, s))
 
@@ -625,7 +625,7 @@ def by_secret(request: Request):
     for sec in index:
         for p in (sec["project_ids"] or [""]):
             groups.setdefault(p, []).append(sec)
-    body = "<h1>按机密查看</h1><p class=mute>每个机密现在能被哪些 agent 读取。绿色是面板绑定，灰色是配置文件规则。</p>"
+    body = "<h1>按机密查看</h1><p class=mute>每个机密现在能被哪些网关 key 读取。绿色是面板绑定，灰色是配置文件规则。</p>"
     if broad:
         body += ("<div class=flash>不在下表中：%s。它们是 by-uuid 或全部机密的 key，能读所有机密，不按 UUID 绑定。"
                  "</div>" % esc("、".join(broad)))
@@ -644,7 +644,7 @@ def by_secret(request: Request):
             pgrant = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
                       "<input type=hidden name=target value='%s'><input type=hidden name=back value='/secrets'>"
                       "%s<button>整个项目绑定给</button></form>" % (csrf_field(s), esc(p), agent_select("agent")))
-        body += ("<h2>%s</h2><div class=card>%s<table><tr><th>机密</th><th>能读的 agent</th><th></th></tr>%s</table></div>"
+        body += ("<h2>%s</h2><div class=card>%s<table><tr><th>机密</th><th>能读的网关 key</th><th></th></tr>%s</table></div>"
                  % (title, pgrant, rows))
     return HTMLResponse(page("按机密查看", body, s))
 
@@ -689,9 +689,9 @@ def action_log(request: Request):
                  % (esc(fmt_time(e.get("at", ""))), esc(ACTION_NAMES.get(e.get("action"), e.get("action"))),
                     quote(e.get("agent", "")), esc(e.get("agent", "")), esc(e.get("target", "")),
                     esc(e.get("detail", ""))))
-    body = ("<h1>操作记录</h1><p class=mute>面板里的授权变更（最近 300 条）。agent 读取机密的记录在 VM 日志："
+    body = ("<h1>操作记录</h1><p class=mute>面板里的授权变更（最近 300 条）。各 key 读取机密的记录在 VM 日志："
             "<code>sudo journalctl -u bw-gateway | grep audit</code></p><div class=card><table>"
-            "<tr><th>时间</th><th>操作</th><th>Agent</th><th>UUID</th><th>说明</th></tr>%s</table></div>"
+            "<tr><th>时间</th><th>操作</th><th>网关 key</th><th>UUID</th><th>说明</th></tr>%s</table></div>"
             % (rows or "<tr><td colspan=5 class=mute>暂无</td></tr>"))
     return HTMLResponse(page("操作记录", body, s))
 
@@ -699,7 +699,7 @@ def action_log(request: Request):
 def show_key(s: dict, name: str, key: str, verb: str) -> HTMLResponse:
     body = ("<h1>%s的 key：%s</h1><div class=card><p><b class=warn>只显示这一次。</b>关掉页面后无法再看到，丢了只能更换。</p>"
             "<div class='key mono'>%s</div>"
-            "<p class=mute>交给 agent 时放进它的环境变量 <code>BW_GATEWAY_KEY</code>，不要贴在聊天或代码里。</p>"
+            "<p class=mute>交给使用方时，请对方放进环境变量 <code>BW_GATEWAY_KEY</code>；不要贴在聊天或代码里。同一把 key 给一个还是多个使用方，由你决定。</p>"
             "<p><a href='/agent/%s'>去绑定 UUID →</a></p></div>" % (esc(verb), esc(name), esc(key), quote(name)))
     return HTMLResponse(page("新 key", body, s))
 
@@ -742,7 +742,7 @@ async def do(request: Request):
             msg = "备注已保存"
         elif op == "delete":
             if f.get("confirm", "").strip().lower() != name:
-                raise G.GrantError("请输入 agent 名字确认删除")
+                raise G.GrantError("请输入 key 名字确认删除")
             if name in env:
                 raise G.GrantError("这把 key 在配置文件里，只能在 VM 上删除")
             STORE.update(lambda d: G.delete_agent(d, name))
