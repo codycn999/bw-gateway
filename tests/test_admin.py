@@ -303,6 +303,8 @@ def test_access_login_still_needs_password(access):
     assert c.post("/login", data={"password": "nope"}).headers["location"].startswith("/login?m=")
     r = c.post("/login", data={"password": PASSWORD})
     assert r.status_code == 303 and "secure" in r.headers["set-cookie"].lower()
+    # Strict would be withheld on the redirect chain back from the Access login
+    assert "samesite=lax" in r.headers["set-cookie"].lower()
     assert c.get("/").status_code == 200
 
 
