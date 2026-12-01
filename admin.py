@@ -440,7 +440,11 @@ def start_session(email: Optional[str]) -> RedirectResponse:
     log.info("admin login ok via=%s by=%s", ("cloudflare-access " + email) if email else "local",
              "access-only" if email and skip_password() else "password")
     r = RedirectResponse("/", status_code=303)
-    r.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/", max_age=SESSION_MAX,
+    # Lax, not Strict: arriving from the Cloudflare Access login is a cross-site
+    # redirect chain, and Strict cookies are withheld for that whole chain, so
+    # /login -> / -> /login looped. POSTs stay protected by the CSRF token,
+    # the Origin check, and Lax itself (no cookie on cross-site POSTs).
+    r.set_cookie(COOKIE, token, httponly=True, samesite="lax", path="/", max_age=SESSION_MAX,
                  secure=bool(email))
     return r
 
