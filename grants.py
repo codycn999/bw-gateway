@@ -34,7 +34,7 @@ import re
 import tempfile
 import threading
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 log = logging.getLogger("bw-gateway")
 
@@ -228,6 +228,38 @@ def revoke(d: dict, name: str, target: str) -> None:
     if g is None:
         raise GrantError("%s 没有绑定 %s" % (name, target))
     _log(d, "revoke", name, target, "%s %s" % (g.get("kind", ""), g.get("label", "")))
+
+
+def set_secret_group(d: dict, name: str, prefix: str, members: List[dict], bind: bool, env_names) -> int:
+    """Batch current UUID bindings; the caller resolves members from the vault index.
+
+    Call inside one GrantStore.update so the complete group changes atomically.
+    Existing bindings (including their notes/timestamps) are preserved on bind;
+    unbind only removes direct secret bindings, never project grants.
+    """
+    if name not in d.get("agents", {}) and name not in env_names:
+        raise GrantError("没有这个网关 key：%s" % name)
+    targets = {check_uuid(sec["id"]): sec["key"] for sec in members}
+    if not targets:
+        raise GrantError("这个分组没有可操作的机密，请刷新页面")
+    e = _entry(d, name, create=True)
+    if bind and e.get("disabled"):
+        raise GrantError("这把 key 已停用，请先重新启用")
+    changed = 0
+    for target, label in targets.items():
+        if bind:
+            if target in e["grants"]:
+                continue
+            grant(d, name, target, "secret", label, "", env_names)
+        else:
+            if e["grants"].get(target, {}).get("kind") != "secret":
+                continue
+            revoke(d, name, target)
+        changed += 1
+    if changed:
+        _log(d, "grant_group" if bind else "revoke_group", name, prefix or "（未分组）",
+             "%s %d 个机密（当前 UUID）" % ("绑定" if bind else "解绑", changed))
+    return changed
 
 
 def move(d: dict, src: str, dst: str, target: str, env_names) -> None:

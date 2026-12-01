@@ -484,3 +484,205 @@ def test_invalid_stored_accent_falls_back(env, value):
     adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", value))
     assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
     assert adm.get("/login").status_code == 200
+
+
+@pytest.fixture
+def named_groups(env, monkeypatch):
+    """A prefix spans projects and contains duplicate names and nested paths."""
+    names = ["ops/token", "ops2/token", "ops/nested/password", "ops//user",
+             "Ops/token", "ops-extra/token", "PLAIN", "/leading"]
+    members = {}
+    for (sid, secret), name in zip(SECRETS.items(), names):
+        monkeypatch.setattr(secret, "key", name)
+        members.setdefault(name.partition("/")[0] if "/" in name else "", set()).add(str(sid))
+    # One duplicate name in the same group, in a different project.
+    from types import SimpleNamespace
+    sid = uuid.uuid4()
+    monkeypatch.setitem(SECRETS, sid, SimpleNamespace(
+        id=sid, key="ops/token", value="duplicate-group-value", note="", project_ids=[str(uuid.uuid4())]))
+    members["ops"].add(str(sid))
+    return members
+
+
+def test_name_prefix_groups_and_project_view(env, named_groups):
+    _, adm, adminmod, _ = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    actual = adminmod.secret_groups(adminmod.vault_index())
+    assert {prefix: {sec["id"] for sec in members} for prefix, members in actual.items()} == named_groups
+    assert list(actual)[-1] == ""
+    page = adm.get("/secrets").text
+    assert "按名称前缀" in page and "整组绑定" in page and "未分组" in page
+    assert page.count("<b>ops/token</b>") == 2
+    assert "整组绑定" in adm.get("/agent/muse").text
+    assert "整个项目绑定给" in adm.get("/secrets?group=project").text
+    for secret in SECRETS.values():
+        assert len(secret.value) < 4 or secret.value not in page
+    assert not any(call in FakeSecrets.calls for call in ("get", "get_by_ids"))
+
+
+def test_group_bind_is_exact_atomic_and_idempotent(env, named_groups, monkeypatch):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    # Existing notes and timestamps survive a group bind.
+    existing_id = sorted(named_groups["ops"])[0]
+    do(adm, csrf, op="grant", agent="muse", target=existing_id, note="keep this note")
+    existing = dict(adminmod.STORE.data()["agents"]["muse"]["grants"][existing_id])
+    writes = []
+    original_write = adminmod.STORE._write
+
+    def write(data):
+        writes.append(set(data["agents"]["muse"]["grants"]))
+        original_write(data)
+
+    monkeypatch.setattr(adminmod.STORE, "_write", write)
+    r = do(adm, csrf, op="grant_group", agent="muse", prefix="ops", back="/secrets")
+    assert r.status_code == 303 and r.headers["location"] == "/secrets"
+    assert writes == [named_groups["ops"]]  # a single, complete store write
+    entry = adminmod.STORE.data()["agents"]["muse"]
+    assert set(entry["grants"]) == named_groups["ops"]
+    assert entry["grants"][existing_id] == existing
+    for sid in named_groups["ops"]:
+        assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == 200
+    for group in ("ops2", "Ops", "ops-extra", ""):
+        for sid in named_groups[group]:
+            assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == 404
+    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
+    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert "绑定 0 个机密" in adm.get("/secrets").text
+    assert adminmod.STORE.data()["log"][-1]["action"] == "grant_group"
+
+
+def test_group_revoke_keeps_other_groups_agents_and_project_access(env, named_groups):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    create(adm, csrf, "other")
+    for name in ("muse", "other"):
+        do(adm, csrf, op="grant_group", agent=name, prefix="ops")
+    do(adm, csrf, op="grant_group", agent="muse", prefix="ops2")
+    do(adm, csrf, op="grant", agent="muse", target=PROJ)
+    r = do(adm, csrf, op="revoke_group", agent="muse", prefix="ops", back="/agent/muse")
+    assert r.status_code == 303 and r.headers["location"] == "/agent/muse"
+    store = adminmod.STORE.data()
+    assert set(store["agents"]["muse"]["grants"]) == named_groups["ops2"] | {PROJ}
+    assert set(store["agents"]["other"]["grants"]) == named_groups["ops"]
+    page = adm.get("/agent/muse").text
+    assert "仍可通过项目绑定" in page
+    for sid in named_groups["ops"]:
+        expected = 200 if PROJ in SECRETS[uuid.UUID(sid)].project_ids else 404
+        assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == expected
+    do(adm, csrf, op="revoke_group", agent="muse", prefix="ops")
+    assert "解绑 0 个机密" in adm.get("/secrets").text
+    assert "分组解绑" in adm.get("/log").text
+
+
+def test_group_revoke_preserves_env_rules_and_allows_disabled_keys(env, named_groups, monkeypatch):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    monkeypatch.setitem(adminmod.gw.AGENTS, adminmod.gw.hash_key(KEY_A), adminmod.gw.Agent("cody", ["ops/*"]))
+    do(adm, csrf, op="grant_group", agent="cody", prefix="ops")
+    do(adm, csrf, op="revoke_group", agent="cody", prefix="ops")
+    assert "仍可通过项目绑定、配置规则" in adm.get("/secrets").text
+    assert not adminmod.STORE.data()["agents"]["cody"]["grants"]
+    for sid in named_groups["ops"]:
+        assert gw.get("/v1/value/" + sid, headers=bearer(KEY_A)).status_code == 200
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
+    do(adm, csrf, op="disable", agent="muse")
+    assert "整组解绑" in adm.get("/secrets").text
+    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    do(adm, csrf, op="grant_group", agent="muse", prefix="ops2")
+    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert "这把 key 已停用" in adm.get("/secrets").text
+    do(adm, csrf, op="revoke_group", agent="muse", prefix="ops")
+    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+    assert gw.get("/v1/whoami", headers=bearer(key)).status_code == 401
+
+
+def test_ungrouped_bind_and_revoke_require_explicit_prefix(env, named_groups):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant_group", agent="muse")
+    assert "缺少分组信息" in adm.get("/secrets").text
+    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+    do(adm, csrf, op="grant_group", agent="muse", prefix="")
+    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == named_groups[""]
+    do(adm, csrf, op="revoke_group", agent="muse", prefix="")
+    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+
+
+@pytest.mark.parametrize("op", ["grant_group", "revoke_group"])
+def test_group_operations_reject_unknown_groups_and_unavailable_vault(env, named_groups, monkeypatch, op):
+    _, adm, adminmod, _ = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    for prefix in ("missing", "ops/*", "ops/", "<script>"):
+        do(adm, csrf, op=op, agent="muse", prefix=prefix)
+        page = adm.get("/secrets").text
+        assert "这个分组已不存在" in page and "<script>" not in page
+        assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    monkeypatch.setattr(adminmod, "vault_index", lambda: None)
+    do(adm, csrf, op=op, agent="muse", prefix="ops")
+    assert "无法校验分组" in adm.get("/").text
+    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+
+
+def test_group_operations_auth_and_broad_key_guards(env, named_groups):
+    _, adm, adminmod, _ = env
+    fields = {"op": "grant_group", "agent": "cody", "prefix": "ops"}
+    assert adm.post("/do", data=fields).status_code == 303
+    csrf = login(adm)
+    assert adm.post("/do", data=fields).status_code == 403
+    do(adm, csrf, op="grant_group", agent="ghost", prefix="ops")
+    assert "没有这个网关 key" in adm.get("/secrets").text
+    do(adm, csrf, op="grant_group", agent="chat", prefix="ops")
+    assert "分组绑定不能限制" in adm.get("/secrets").text
+    assert not adminmod.STORE.data()["agents"]
+
+
+def test_new_group_member_requires_another_bind(env, named_groups, monkeypatch):
+    from types import SimpleNamespace
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
+    sid = uuid.uuid4()
+    monkeypatch.setitem(SECRETS, sid, SimpleNamespace(
+        id=sid, key="ops/new-token", value="new-group-value", note="", project_ids=[]))
+    adminmod.gw.VAULT._index_at = 0
+    assert gw.get("/v1/value/" + str(sid), headers=bearer(key)).status_code == 404
+    do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
+    assert gw.get("/v1/value/" + str(sid), headers=bearer(key)).status_code == 200
+    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == named_groups["ops"] | {str(sid)}
+
+
+@pytest.mark.parametrize("op", ["grant_group", "revoke_group"])
+def test_group_operation_failure_rolls_back_all_members(env, named_groups, monkeypatch, op):
+    _, adm, adminmod, tmp = env
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    if op == "revoke_group":
+        do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
+    before = (tmp / "state" / "grants.json").read_bytes()
+    before_data = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    name = "grant" if op == "grant_group" else "revoke"
+    original = getattr(G, name)
+    calls = []
+
+    def fail_on_second(*args):
+        calls.append(args[2])
+        if len(calls) == 2:
+            raise G.GrantError("test batch failure")
+        return original(*args)
+
+    monkeypatch.setattr(G, name, fail_on_second)
+    do(adm, csrf, op=op, agent="muse", prefix="ops")
+    assert len(calls) == 2
+    assert "test batch failure" in adm.get("/secrets").text
+    assert (tmp / "state" / "grants.json").read_bytes() == before
+    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before_data

@@ -147,6 +147,28 @@ the verified Google account alone opens the panel. Panel access then rests on
 that Google account (keep 2-step verification on) and on the Access policy.
 Loopback / SSH access still asks for the password.
 
+### Group secrets by name prefix
+
+The **按机密查看** page defaults to groups based on the literal text before
+the first `/` in each secret name. For example, `github/token` and
+`github/ci/key` belong to `github/`. Matching is case-sensitive and exact:
+`GitHub/` and `github-prod/` are separate groups. Names without a prefix
+(including names beginning with `/`) appear under **未分组**. Groups span
+Bitwarden projects; the original project view remains available under
+**按 Bitwarden 项目**.
+
+Choose a gateway key beside a group and select **整组绑定** or **整组解绑**.
+The key detail page offers the same actions under **按名称分组授权**.
+Group operations atomically add or remove direct UUID bindings for the
+currently visible members. Existing bindings and their notes are preserved
+when binding again; newly added secrets require another group bind.
+Unbinding a group removes its direct secret bindings, including those
+originally added individually. Project bindings and environment rules remain
+in effect; the panel reports when these still allow access. Disabled keys
+can have their group bindings removed but cannot receive new group bindings.
+Both individual UUID changes and the group operation are recorded in the
+audit log. The gateway's permission model and deployment process are unchanged.
+
 ### Panel appearance
 
 The admin panel uses a dark gray theme. On **设置 → 外观与强调色**, choose

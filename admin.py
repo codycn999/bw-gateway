@@ -319,6 +319,52 @@ def describe(target: str, index: List[dict], pnames: Dict[str, str]) -> Optional
     return None
 
 
+def secret_groups(index: List[dict]) -> Dict[str, List[dict]]:
+    """Use the literal first name segment, case-sensitive; empty means ungrouped."""
+    groups: Dict[str, List[dict]] = {}
+    for sec in sorted(index, key=lambda x: (x["key"], x["id"])):
+        prefix, slash, _ = sec["key"].partition("/")
+        groups.setdefault(prefix if slash else "", []).append(sec)
+    return dict(sorted(groups.items(), key=lambda item: (item[0] == "", item[0])))
+
+
+GROUP_HELP = ("整组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
+              "整组解绑仅移除本组的机密 UUID 绑定；项目绑定、配置规则和 by-uuid 权限仍可能允许读取。")
+
+
+def direct_group_count(a: dict, members: List[dict]) -> int:
+    return sum(a["grants"].get(sec["id"], {}).get("kind") == "secret" for sec in members)
+
+
+def group_actions(s: dict, prefix: str, members: List[dict], agents: List[dict], back: str,
+                  fixed_agent: bool = False) -> str:
+    forms = ""
+    for bind in (True, False):
+        eligible = ([a for a in agents if not a["disabled"] and not reads_everything(a)
+                     and direct_group_count(a, members) < len(members)] if bind else
+                    [a for a in agents if direct_group_count(a, members)])
+        if not eligible:
+            continue
+        label = "整组绑定" if bind else "整组解绑"
+        op = "grant_group" if bind else "revoke_group"
+        if fixed_agent:
+            a = eligible[0]
+            count = len(members) - direct_group_count(a, members) if bind else direct_group_count(a, members)
+            forms += btn(s, op, "%s（%d）" % (label, count), {"agent": a["name"], "prefix": prefix},
+                         "primary" if bind else "danger", back)
+        else:
+            options = "".join("<option value='%s'>%s · 已绑定 %d/%d%s</option>" % (
+                esc(a["name"]), esc(a["name"]), direct_group_count(a, members), len(members),
+                " · 已停用" if a["disabled"] else "") for a in eligible)
+            forms += ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value='%s'>"
+                      "<input type=hidden name=prefix value='%s'><input type=hidden name=back value='%s'>"
+                      "<select name=agent aria-label='%s的网关 key' required><option value=''>选择网关 key</option>%s</select>"
+                      "<button class='%s'>%s</button></form>"
+                      % (csrf_field(s), op, esc(prefix), esc(back), label, options,
+                         "primary" if bind else "danger", label))
+    return forms or "<span class=mute>暂无可操作的网关 key</span>"
+
+
 def fmt_time(iso: str) -> str:
     if not iso:
         return ""
@@ -392,6 +438,8 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin:28px 0}.stat{border:1px solid var(--line);background:var(--card);border-radius:12px;padding:20px 22px}.stat-label{display:block;font-size:14px;color:var(--mute);margin-bottom:8px}.stat strong{font-size:30px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-1px}.stat.highlight strong{color:var(--acc-text)}.stat small{color:var(--mute);font-size:12px;margin-left:8px}.stat.highlight{border-top:2px solid var(--acc-text);padding-top:19px}
 .settings-section{max-width:900px}.settings-section>h2{margin-top:0}.appearance{display:flex;gap:28px;align-items:center;flex-wrap:wrap}.appearance-controls{flex:1;min-width:200px}.appearance-controls h3{font-size:16px;font-weight:550;margin:0 0 6px}.color-input{width:64px;height:44px;padding:4px;cursor:pointer;min-width:0}.color-form{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.color-form label{font-size:14px;color:var(--mute)}.theme-sample{width:220px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:16px;flex-shrink:0}.sample-bar{display:flex;gap:4px;padding-bottom:14px;border-bottom:1px solid var(--line)}.sample-bar i{display:block;width:5px;height:5px;border-radius:50%;background:var(--mute)}.sample-content{display:flex;gap:12px;padding-top:14px}.sample-nav{width:30px;border-radius:4px;background:color-mix(in srgb,var(--acc) 20%,var(--bg));border-left:2px solid var(--acc-text)}.sample-main{flex:1}.sample-main b{font-size:13px;display:block;margin-bottom:10px}.sample-main span{display:block;width:70px;padding:5px 8px;font-size:12px;text-align:center;background:var(--acc);color:var(--acc-ink);border-radius:5px}.color-details{border-top:1px solid var(--line);padding-top:18px;margin-top:22px}.color-details summary{cursor:pointer;color:var(--mute);font-size:14px}.color-details form{margin-top:14px}.reset{margin-top:18px}.reset button{font-size:13px;min-height:34px;padding:5px 10px;background:transparent}.empty{padding:38px 20px;text-align:center;color:var(--mute)}
 .login-shell{min-height:100vh;display:grid;place-items:center;padding:30px 20px;background:radial-gradient(ellipse at 50% 0%,#27292d,transparent 65%)}.login-main{max-width:460px;width:100%;padding:0}.login-main .brand{justify-content:center;padding:0 0 36px}.login-main .card{padding:32px;margin:0}.login-main h1{font-size:24px}.login-main form{display:grid;gap:18px;margin-top:26px}.login-main input{width:100%;min-width:0}.login-main .helper{margin-top:8px}.login-foot{text-align:center;font-size:12px;color:var(--mute);margin-top:24px}
+.view-switch{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px}.group-tools{padding:0 24px 18px;border-bottom:1px solid var(--line)}.secret-group .card-head h2{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.secret-group .group-tools .inline{max-width:100%}.secret-group select{min-width:190px}
+@media(max-width:760px){.group-tools{padding:0 18px 16px}.group-tools .inline{display:flex;margin:8px 0}.group-tools select{flex:1;min-width:0}.group-tools button{min-width:90px}.view-switch .button{flex:1;font-size:13px}.secret-group .card-head h2{font-size:17px}}
 @media(min-width:1600px){main{padding-top:48px}.stats{gap:20px}}
 @media(max-width:1100px){.sidebar{width:204px;padding-left:12px;padding-right:12px}.workspace{margin-left:204px}main{padding:28px 24px 50px}.topbar{padding:0 24px}.stats{gap:10px}.stat{padding:18px 15px}.stat.highlight{padding-top:17px}.stat small{display:none}}
 @media(max-width:760px){.sidebar{position:static;width:auto;padding:18px 18px 12px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0 0 18px}.brand small{display:none}.brand-mark{width:28px;height:32px;font-size:16px}.brand b{font-size:16px}.nav-caption,.sidebar-foot{display:none}.sidebar nav{display:flex;gap:5px;overflow-x:auto}.nav-link{padding:9px 11px;white-space:nowrap;gap:7px;font-size:14px}.nav-link .icon{width:16px;height:16px}.workspace{margin-left:0}.topbar{height:58px;padding:0 20px}main{padding:26px 20px 40px}h1{font-size:24px}.stats{grid-template-columns:repeat(2,minmax(0,1fr));margin:22px 0}.stat{padding:16px}.stat.highlight{padding-top:15px}.stat strong{font-size:27px}.card{padding:18px}.table-card{padding:0}.table-card .card-head{padding:18px 18px 0}input[type=text],input[type=password]{min-width:0}.row>input,.row>select,.row>label.field{width:100%;flex-basis:100%}.row>button{width:100%}.card-head{flex-wrap:wrap}.card-head .mute{font-size:12px}.theme-sample{width:100%;max-width:280px}.appearance{gap:22px}th,td{padding:14px 12px}td:first-child,th:first-child{padding-left:18px}td:last-child,th:last-child{padding-right:18px}.table-card table{min-width:580px}.breadcrumb{font-size:13px}.login-main .card{padding:26px}.login-main{padding:0}}
@@ -662,6 +710,15 @@ def agent_page(name: str, request: Request):
             "<h2>绑定新的 UUID</h2><div class=card>%s<p class=mute>绑定项目时，这把 key 能读项目里现在和以后的所有机密。"
             "改动立即生效，持有这把 key 的一方可用 <code>GET /v1/secrets</code> 查看它能读什么。</p></div>"
             % (esc(name), status_tags(a), env_info, note_form, actions, len(a["grants"]), grows, picker))
+    if index is not None and not reads_everything(a):
+        group_rows = "".join(
+            "<tr><td><b>%s</b></td><td>%d / %d</td><td>%s</td></tr>" % (
+                esc(prefix + "/" if prefix else "未分组"), direct_group_count(a, members), len(members),
+                group_actions(s, prefix, members, [a], back, fixed_agent=True))
+            for prefix, members in secret_groups(index).items())
+        body += ("<h2>按名称分组授权</h2><p class=helper>%s</p><div class='card table-card'><table>"
+                 "<tr><th>名称前缀</th><th>已绑定 / 机密数</th><th>分组操作</th></tr>%s</table></div>"
+                 % (GROUP_HELP, group_rows or "<tr><td colspan=3 class=mute>暂无可见机密</td></tr>"))
     return HTMLResponse(page(name, body, s))
 
 
@@ -674,7 +731,8 @@ def by_secret(request: Request):
     pnames = project_names()
     d = STORE.data()
     env = env_agents()
-    active = [a for a in all_agents() if not a["disabled"]]
+    every_agent = all_agents()
+    active = [a for a in every_agent if not a["disabled"]]
     agents = [a for a in active if not reads_everything(a)]
     broad = [a["name"] for a in active if reads_everything(a)]
 
@@ -696,33 +754,55 @@ def by_secret(request: Request):
                            % (cls, quote(a["name"]), esc(how), esc(a["name"] + (" · " + how if how != "绑定" else ""))))
         return "".join(out) or "<span class=mute>无</span>"
 
-    groups: Dict[str, List[dict]] = {}
-    for sec in index:
-        for p in (sec["project_ids"] or [""]):
-            groups.setdefault(p, []).append(sec)
-    body = "<h1>按机密查看</h1><p class=mute>查看每个机密的访问范围。强调色标记面板绑定，灰色标记配置文件规则。</p>"
+    by_project = request.query_params.get("group") == "project"
+    back = "/secrets?group=project" if by_project else "/secrets"
+    if by_project:
+        groups: Dict[str, List[dict]] = {}
+        for sec in index:
+            for p in (sec["project_ids"] or [""]):
+                groups.setdefault(p, []).append(sec)
+        groups = dict(sorted(groups.items(), key=lambda item: (item[0] == "", pnames.get(item[0], item[0]))))
+    else:
+        groups = secret_groups(index)
+    body = ("<h1>按机密查看</h1><p class=mute>查看每个机密的访问范围。强调色标记面板绑定，灰色标记配置文件规则。</p>"
+            "<nav class=view-switch aria-label='机密分组方式'><a class='button %s' href='/secrets'%s>按名称前缀</a>"
+            "<a class='button %s' href='/secrets?group=project'%s>按 Bitwarden 项目</a></nav>"
+            % ("" if by_project else "primary", "" if by_project else ' aria-current="page"',
+               "primary" if by_project else "", ' aria-current="page"' if by_project else ""))
+    if not by_project:
+        body += ("<p class=helper>按机密名称中第一个 <code>/</code> 前的部分分组，精确区分大小写；无前缀的归入“未分组”。"
+                 "下拉框中的已绑定数量仅统计机密 UUID 绑定。</p><p class=helper>%s</p>" % GROUP_HELP)
     if broad:
         body += ("<div class=flash>不在下表中：%s。它们是 by-uuid 或全部机密的 key，能读所有机密，不按 UUID 绑定。"
                  "</div>" % esc("、".join(broad)))
     if not groups:
         body += "<div class='card empty'>暂无可见机密。请确认 Bitwarden 机器账户已获得项目访问权限。</div>"
-    for p in sorted(groups, key=lambda p: (p == "", pnames.get(p, p))):
-        title = ("项目 %s <span class='mono mute'>%s</span>" % (esc(pnames.get(p, "")), esc(p))) if p else "不在项目里的机密"
+    for group, members in groups.items():
+        if by_project:
+            title = ("项目 %s <span class='mono mute'>%s</span>" % (esc(pnames.get(group, "")), esc(group))) if group else "不在项目里的机密"
+        else:
+            title = esc(group + "/" if group else "未分组")
         rows = ""
-        for sec in sorted(groups[p], key=lambda x: x["key"]):
+        for sec in sorted(members, key=lambda x: (x["key"], x["id"])):
             grant_form = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
-                          "<input type=hidden name=target value='%s'><input type=hidden name=back value='/secrets'>"
+                          "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
                           "%s<button>绑定给</button></form>"
-                          % (csrf_field(s), esc(sec["id"]), agent_select("agent")))
-            rows += ("<tr><td><b>%s</b><div class='mono mute'>%s</div></td><td>%s</td><td>%s</td></tr>"
-                     % (esc(sec["key"]), esc(sec["id"]), readers(sec), grant_form))
-        pgrant = ""
-        if p:
-            pgrant = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
-                      "<input type=hidden name=target value='%s'><input type=hidden name=back value='/secrets'>"
-                      "%s<button>整个项目绑定给</button></form>" % (csrf_field(s), esc(p), agent_select("agent")))
-        body += ("<h2>%s</h2><div class=card>%s<table><tr><th>机密</th><th>能读的网关 key</th><th></th></tr>%s</table></div>"
-                 % (title, pgrant, rows))
+                          % (csrf_field(s), esc(sec["id"]), esc(back), agent_select("agent")))
+            projects = "、".join(pnames.get(p, p) for p in sec["project_ids"]) or "无项目"
+            rows += ("<tr><td><b>%s</b><div class='mono mute'>%s</div><div class=mute>项目：%s</div></td>"
+                     "<td>%s</td><td>%s</td></tr>"
+                     % (esc(sec["key"]), esc(sec["id"]), esc(projects), readers(sec), grant_form))
+        actions = ""
+        if not by_project:
+            actions = group_actions(s, group, members, every_agent, back)
+        elif group:
+            actions = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
+                       "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
+                       "%s<button>整个项目绑定给</button></form>" % (csrf_field(s), esc(group), esc(back), agent_select("agent")))
+        body += ("<section class='card table-card secret-group' aria-label='%s'><div class=card-head><h2>%s</h2>"
+                 "<span class=mute>%d 个机密</span></div><div class=group-tools>%s</div>"
+                 "<table><tr><th>机密 / 所属项目</th><th>能读的网关 key</th><th>单项操作</th></tr>%s</table></section>"
+                 % (esc(group or "未分组"), title, len(members), actions, rows))
     return HTMLResponse(page("按机密查看", body, s))
 
 
@@ -773,7 +853,8 @@ def settings_page(request: Request):
     return HTMLResponse(page("设置", body, s))
 
 
-ACTION_NAMES = {"setting": "设置","create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
+ACTION_NAMES = {"grant_group": "分组绑定", "revoke_group": "分组解绑",
+                "setting": "设置","create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
                 "grant": "绑定", "revoke": "解绑", "move": "调换", "note": "备注"}
 
 
@@ -789,7 +870,7 @@ def action_log(request: Request):
                     esc(e.get("detail", ""))))
     body = ("<h1>操作记录</h1><p class=mute>面板里的授权变更（最近 300 条）。各 key 读取机密的记录在 VM 日志："
             "<code>sudo journalctl -u bw-gateway | grep audit</code></p><div class='card table-card'><table>"
-            "<tr><th>时间</th><th>操作</th><th>网关 key</th><th>UUID</th><th>说明</th></tr>%s</table></div>"
+            "<tr><th>时间</th><th>操作</th><th>网关 key</th><th>UUID / 分组</th><th>说明</th></tr>%s</table></div>"
             % (rows or "<tr><td colspan=5 class=mute>暂无</td></tr>"))
     return HTMLResponse(page("操作记录", body, s))
 
@@ -853,6 +934,38 @@ async def do(request: Request):
                 raise G.GrantError("这把 key 在配置文件里，只能在 VM 上删除")
             STORE.update(lambda d: G.delete_agent(d, name))
             msg, back = "已删除 %s 及其所有绑定" % name, "/"
+        elif op in ("grant_group", "revoke_group"):
+            if "prefix" not in f:
+                raise G.GrantError("缺少分组信息，请刷新页面")
+            prefix = f["prefix"]
+            a = next((a for a in all_agents() if a["name"] == name), None)
+            if a is None:
+                raise G.GrantError("没有这个网关 key：%s" % name)
+            bind = op == "grant_group"
+            if bind and reads_everything(a):
+                raise G.GrantError("这把 key 可读取所有机密，分组绑定不能限制它的访问范围，请使用按 UUID 授权的 key")
+            index = vault_index()
+            if index is None:
+                raise G.GrantError("暂时连不上 Bitwarden，无法校验分组，稍后再试")
+            members = secret_groups(index).get(prefix)
+            if not members:
+                raise G.GrantError("这个分组已不存在或机器账户不可见，请刷新页面")
+            count = STORE.update(lambda d: G.set_secret_group(d, name, prefix, members, bind, env))
+            label = prefix + "/" if prefix else "未分组"
+            msg = "分组 %s：已为 %s %s %d 个机密" % (label, name, "绑定" if bind else "解绑", count)
+            if bind:
+                msg += "（已有绑定已跳过，之后新增的机密需再次绑定）"
+            else:
+                entry = STORE.data().get("agents", {}).get(name, {})
+                remaining = entry.get("grants", {})
+                base = env_agents().get(name)
+                still_readable = sum(
+                    sec["id"] in remaining or reads_everything(a)
+                    or any(remaining.get(p, {}).get("kind") == "project" for p in sec["project_ids"])
+                    or bool(base and base.can_read(sec["key"], sec["id"], sec["project_ids"]))
+                    for sec in members) if not entry.get("disabled") else 0
+                if still_readable:
+                    msg += "；其中 %d 个机密仍可通过项目绑定、配置规则等其他授权读取" % still_readable
         elif op == "grant":
             raw = (f.get("target") or "").strip() or (f.get("pick") or "").strip()
             if not raw:
