@@ -2,6 +2,8 @@
 Description=bw-gateway admin panel (127.0.0.1:8081, reach it through an SSH port-forward)
 After=network-online.target
 Wants=network-online.target
+# Restarting bw-gateway (as the deploy script does) restarts the panel too.
+PartOf=bw-gateway.service
 
 [Service]
 Type=simple

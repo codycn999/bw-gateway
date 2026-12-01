@@ -346,10 +346,15 @@ def test_access_can_skip_password(access, monkeypatch):
     r = c.get("/login")
     assert r.status_code == 303 and r.headers["location"] == "/"
     assert c.get("/").status_code == 200
-    # a protected page sends a fresh visitor through /login and straight in
+    # any page opens the session on the spot: no /login round trip to loop on
     d = remote(token(email="second@example.com"))
-    assert d.get("/").headers["location"] == "/login"
-    assert d.get("/login").status_code == 303 and d.get("/").status_code == 200
+    r = d.get("/secrets")
+    assert r.status_code == 200 and "samesite=lax" in r.headers["set-cookie"].lower()
+    assert "secure" in r.headers["set-cookie"].lower()
+    assert "set-cookie" not in d.get("/").headers          # cookie reused, no new session
+    # even if the browser drops the cookie, the page still renders instead of redirecting
+    d.cookies.clear()
+    assert d.get("/").status_code == 200
     # loopback still needs the password, and a bad token still gets 403
     assert "type=password" in local.get("/login").text
     assert remote(token(email="intruder@example.com")).get("/login").status_code == 403
