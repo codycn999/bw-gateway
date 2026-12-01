@@ -122,9 +122,10 @@ def test_create_grant_revoke_flow(env):
     assert [s["name"] for s in gw.get("/v1/secrets", headers=h).json()["secrets"]] == ["DB_PASSWORD"]
     assert gw.get("/v1/value/DB_USER", headers=h).status_code == 404
 
-    # the file holds only the hash, never the key
+    # Panel keys remain recoverable; the state file stays owner-only.
     raw = (tmp / "state" / "grants.json").read_text()
-    assert key not in raw and hashlib.sha256(key.encode()).hexdigest() in raw
+    assert json.loads(raw)["agents"]["muse"]["key"] == key
+    assert hashlib.sha256(key.encode()).hexdigest() in raw
     assert oct(os.stat(tmp / "state" / "grants.json").st_mode & 0o777) == "0o600"
 
     do(adm, csrf, op="revoke", agent="muse", target=DB_ID, back="/agent/muse")
@@ -202,6 +203,105 @@ def test_rotate_and_delete(env):
     assert "确认删除" in flash(adm)
     do(adm, csrf, op="delete", agent="muse", confirm="muse")
     assert gw.get("/v1/whoami", headers=bearer(new)).status_code == 401
+
+
+def read_key(adm, csrf, name="muse", **kwargs):
+    return adm.post("/agent/%s/key" % name, data={"csrf": csrf},
+                    headers={"accept": "application/json"}, **kwargs)
+
+
+def test_saved_key_available_after_reload_and_login(env):
+    gw, adm, adminmod, tmp = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    assert "data-key-copy" in adm.get("/").text
+    assert "data-reveal" in adm.get("/agent/muse").text
+    # Ordinary pages and audit logs don't embed the key.
+    for path in ("/", "/agent/muse", "/secrets", "/log"):
+        assert key not in adm.get(path).text
+    adminmod.STORE = G.GrantStore(str(tmp / "state" / "grants.json"))
+    adm.post("/logout", data={"csrf": csrf})
+    csrf = login(adm)
+    r = read_key(adm, csrf)
+    assert r.status_code == 200 and r.json() == {"key": key}
+    assert r.headers["cache-control"] == "no-store"
+    assert gw.get("/v1/whoami", headers=bearer(key)).json() == {"agent": "muse", "allow": []}
+    assert key not in gw.get("/v1/whoami", headers=bearer(key)).text
+    # A browser without JavaScript can still submit the copy form and select the key.
+    r = adm.post("/agent/muse/key", data={"csrf": csrf})
+    assert r.status_code == 200 and key in r.text
+    assert "<noscript>" in r.text
+
+
+def test_copy_key_requires_session_csrf_and_same_origin(env):
+    _, adm, _, _ = env
+    assert read_key(adm, "wrong").status_code == 303
+    csrf = login(adm)
+    create(adm, csrf, "muse")
+    assert read_key(adm, "wrong").status_code == 403
+    assert adm.post("/agent/muse/key").status_code == 403
+    r = adm.post("/agent/muse/key", data={"csrf": csrf}, headers={"origin": "https://evil.example"})
+    assert r.status_code == 403
+    assert adm.get("/agent/muse/key").status_code == 405
+    adm.post("/logout", data={"csrf": csrf})
+    assert read_key(adm, csrf).status_code == 303
+
+
+def test_copy_after_rotation_and_deletion(env):
+    gw, adm, _, tmp = env
+    csrf = login(adm)
+    old = create(adm, csrf, "muse")
+    do(adm, csrf, op="grant", agent="muse", target=DB_ID)
+    r = do(adm, csrf, op="rotate", agent="muse")
+    new = re.search(r"(bwg_[A-Za-z0-9_-]+)", r.text).group(1)
+    assert new != old and read_key(adm, csrf).json() == {"key": new}
+    assert old not in (tmp / "state" / "grants.json").read_text()
+    assert gw.get("/v1/whoami", headers=bearer(old)).status_code == 401
+    assert gw.get("/v1/value/" + DB_ID, headers=bearer(new)).text == "db-pass"
+    do(adm, csrf, op="delete", agent="muse", confirm="muse")
+    assert read_key(adm, csrf).status_code == 404
+    assert new not in (tmp / "state" / "grants.json").read_text()
+
+
+def test_legacy_and_env_keys_remain_hash_only(env):
+    gw, adm, adminmod, _ = env
+    csrf = login(adm)
+    old = "bwg_legacy_only_hash"
+    adminmod.STORE.update(lambda d: G.create_agent(d, "legacy", hashlib.sha256(old.encode()).hexdigest(), "", set()))
+    assert gw.get("/v1/whoami", headers=bearer(old)).json() == {"agent": "legacy", "allow": []}
+    assert read_key(adm, csrf, "legacy").status_code == 409
+    assert "更换 key" in adm.get("/agent/legacy").text
+    assert "data-key-copy" not in adm.get("/agent/cody").text
+    assert read_key(adm, csrf, "cody").status_code == 404
+    assert read_key(adm, csrf, "ghost").status_code == 404
+    do(adm, csrf, op="rotate", agent="legacy")
+    assert read_key(adm, csrf, "legacy").status_code == 200
+    assert gw.get("/v1/whoami", headers=bearer(old)).status_code == 401
+
+
+def test_copy_refuses_inconsistent_key_and_store_drops_stale_key(env):
+    _, adm, adminmod, _ = env
+    csrf = login(adm)
+    key = create(adm, csrf, "muse")
+    adminmod.STORE.update(lambda d: d["agents"]["muse"].update(key="wrong-key"))
+    assert read_key(adm, csrf).status_code == 409
+    adminmod.STORE.update(lambda d: G.rotate_key(d, "muse", hashlib.sha256(key.encode()).hexdigest()))
+    assert "key" not in adminmod.STORE.data()["agents"]["muse"]
+    with pytest.raises(G.GrantError, match="不匹配"):
+        adminmod.STORE.update(lambda d: G.rotate_key(d, "muse", "a" * 64, key))
+
+
+def test_copy_script_and_csp(env):
+    _, adm, _, _ = env
+    login(adm)
+    r = adm.get("/")
+    assert 'src="/assets/admin.js"' in r.text
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "connect-src 'self'" in csp
+    assert "script-src 'unsafe-inline'" not in csp
+    script = adm.get("/assets/admin.js")
+    assert script.status_code == 200
+    assert script.headers["content-type"].startswith("application/javascript")
 
 
 def test_pages_render_without_values(env):

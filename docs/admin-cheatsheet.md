@@ -16,7 +16,7 @@ gcloud compute ssh <VM名> -- -N -L 8081:127.0.0.1:8081
 
 Google 登录后是否还要输管理员密码，在面板的 **设置** 页切换，立即生效（env 里的 `GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD` 只是默认值）。关闭密码后只靠 Google 账号把关（务必开启两步验证）；SSH 方式始终要密码。退出时会同时退出 Cloudflare Access 登录。
 
-- **网关 key 与授权**：所有网关 key；点名字进去绑定 / 解绑 / 调换 / 停用
+- **网关 key 与授权**：所有网关 key；直接点 **复制 key**，或点名字进去管理授权、显示 / 隐藏密钥
 - **按机密查看**：每个机密现在能被哪些网关 key 读取
 - **操作记录**：谁在什么时候被绑了 / 解了什么
 
@@ -36,7 +36,9 @@ sudo nano /usr/local/bin/bw-gateway-deploy    # 在 systemctl restart bw-gateway
 ```
 改密码：先删掉旧行 `sudo sed -i '/^GATEWAY_ADMIN_PASSWORD_HASH=/d' /etc/bw-gateway/env`，再执行上面第一条，然后 `sudo systemctl restart bw-gateway-admin`。
 
-面板绑定存在 `/var/lib/bw-gateway/grants.json`（只有 key 的哈希，没有 key 和机密的值）。配置文件里的 key 也会出现在面板里，可以给它绑定 UUID、停用；但更换或删除它仍然要改配置文件。带 `by-uuid` 的 key 拿到任何 UUID 都能读，绑定对它不起限制作用：在面板里新建一把 key、绑定好 UUID 交给使用方，再把旧 key 停用。
+面板绑定存在 `/var/lib/bw-gateway/grants.json`（权限 `0600`）。新建或更换后的面板 key 会保存原值和认证哈希，之后登录面板可随时复制，不必在系统外另行保存；文件不保存 Bitwarden 机密值。旧面板 key 只有哈希，不能恢复原值；更换一次后即可复制，原有授权会保留。更换会立即使旧 key 失效，需要更新使用方的凭证。
+
+配置文件里的 key 仍然只有哈希，可以在面板绑定 UUID、停用，但无法复制原值，更换或删除仍需改配置文件。带 `by-uuid` 的 key 拿到任何 UUID 都能读，绑定对它不起限制作用：在面板里新建一把 key、绑定好 UUID 交给使用方，再把旧 key 停用。
 
 下面是不用面板时的命令行做法。
 
@@ -63,7 +65,7 @@ sudo cat /etc/bw-gateway/env
 sudo journalctl -u bw-gateway --no-pager | grep 'agent key' | tail -1
 ```
 
-> 文件里只存 key 的哈希，**无法从中还原 key**。key 丢了就生成一把新的，删掉旧行。
+> `/etc/bw-gateway/env` 里只存 key 的哈希，**无法从中还原 key**。命令行创建的 key 丢了就生成一把新的，删掉旧行；面板新建的 key 可以随时回到面板复制。
 
 ## 新增网关 key
 

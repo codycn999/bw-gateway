@@ -90,8 +90,17 @@ The Cloudflare tunnel does not route it, it refuses any request that did not
 come straight from loopback (proxy headers, a foreign `Host`), and it needs
 the admin password. It never shows a secret value.
 
-Bindings and panel-created keys (hash only) live in
-`/var/lib/bw-gateway/grants.json`. The gateway re-reads that file whenever it
+Bindings and panel-created keys live in `/var/lib/bw-gateway/grants.json`
+(owner-only, mode `0600`). New and rotated panel keys retain both the hash
+used for authentication and the original credential so a logged-in owner
+can use **复制 key** in the overview or detail page at any time. Details also
+offer **显示 key / 隐藏 key**. Keys are fetched only on demand through a
+session- and CSRF-protected POST with `Cache-Control: no-store`; ordinary
+overview/detail pages and audit logs do not include the credential.
+Older hash-only keys keep working; rotate one in the panel to make it
+copyable while keeping its UUID bindings. Config-file keys remain hash-only
+and cannot be recovered in the panel. Bitwarden secret values are never saved
+in this file. The gateway re-reads that file whenever it
 changes, so every change applies to the next request without a restart. A
 panel binding is added to the key's own rules: `GET /v1/secrets` and
 `/v1/whoami` show the agent what it can read right now. Keys from
@@ -171,7 +180,8 @@ audit log. The gateway's permission model and deployment process are unchanged.
 
 ### Panel appearance
 
-The admin panel uses a dark gray theme. On **设置 → 外观与强调色**, choose
+The admin panel uses a compact dark gray theme with reduced sidebar, header,
+card and table spacing. On **设置 → 外观与强调色**, choose
 an accent with the color picker or enter a six-digit HEX value (for example,
 `#7c9cff`), then save. The accent applies to navigation, primary actions and
 binding indicators on every page, including login. Button and link text

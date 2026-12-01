@@ -9,7 +9,8 @@ without a restart.
       "version": 1,
       "agents": {
         "<name>": {
-          "hash": "<sha256 of the key>"   # only for keys created in the panel
+          "hash": "<sha256 of the key>",  # only for keys created in the panel
+          "key": "<recoverable panel key>",  # absent on older hash-only entries
           "disabled": false,
           "note": "...",
           "created": "<iso time>",
@@ -24,9 +25,11 @@ without a restart.
 
 An entry without "hash" belongs to a key from /etc/bw-gateway/env: the panel
 can add grants to it and disable it, but the key itself stays in that file.
-Only hashes are stored; the file never holds a key or a secret value.
+New panel keys are retained for copying by an authenticated administrator.
+The file is owner-only (0600) and never holds Bitwarden secret values.
 """
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -163,7 +166,18 @@ def check_uuid(value: str) -> str:
     return value
 
 
-def create_agent(d: dict, name: str, digest: str, note: str, env_names) -> None:
+def _save_key(e: dict, digest: str, key: str) -> None:
+    if not HEX64_RE.fullmatch(digest):
+        raise GrantError("bad digest")
+    if key and hashlib.sha256(key.encode()).hexdigest() != digest:
+        raise GrantError("key 与哈希不匹配")
+    e["hash"] = digest
+    e.pop("key", None)
+    if key:
+        e["key"] = key
+
+
+def create_agent(d: dict, name: str, digest: str, note: str, env_names, key: str = "") -> None:
     if name in env_names:
         raise GrantError("配置文件里已有同名 key：%s" % name)
     if name in d.get("agents", {}):
@@ -174,16 +188,16 @@ def create_agent(d: dict, name: str, digest: str, note: str, env_names) -> None:
         if a.get("hash") == digest:
             raise GrantError("key 重复")
     e = _entry(d, name, create=True)
-    e["hash"] = digest
+    _save_key(e, digest, key)
     e["note"] = note
     _log(d, "create", name, detail=note)
 
 
-def rotate_key(d: dict, name: str, digest: str) -> None:
+def rotate_key(d: dict, name: str, digest: str, key: str = "") -> None:
     e = _entry(d, name)
     if not e.get("hash"):
         raise GrantError("这把 key 在配置文件里，只能在 VM 上更换")
-    e["hash"] = digest
+    _save_key(e, digest, key)
     e["rotated"] = now_iso()
     _log(d, "rotate", name)
 

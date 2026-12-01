@@ -13,11 +13,12 @@ import re
 import secrets
 import threading
 import time
+from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 import app as gw
 import grants as G
@@ -191,7 +192,7 @@ async def guard(request: Request, call_next):
     # without the team domain the logout navigation is silently blocked.
     form_action = "'self'" + (" https://" + ACCESS_TEAM if ACCESS_ON else "")
     response.headers["Content-Security-Policy"] = (
-        "default-src 'none'; style-src 'unsafe-inline'; form-action %s; "
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action %s; "
         "frame-ancestors 'none'; base-uri 'none'" % form_action)
     return response
 
@@ -271,6 +272,7 @@ def all_agents() -> List[dict]:
             "disabled": bool(e.get("disabled")),
             "note": e.get("note", ""),
             "created": e.get("created", ""),
+            "copyable": bool(e.get("key")) and base is None,
             "grants": e.get("grants", {}),
         })
     return rows
@@ -418,31 +420,33 @@ def theme_css() -> str:
 
 CSS = """
 :root{color-scheme:dark;--bg:#18191b;--sidebar:#121315;--card:#202124;--raised:#27282c;--fg:#eff0f2;--mute:#a2a5ad;--line:#34363c;--bad:#ff9d9d;--ok:#9ed9b0;--warn:#e9c080}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
 ::selection{background:var(--acc);color:var(--acc-ink)}a{color:var(--acc-text);text-decoration:none}a:hover{text-decoration:underline}
 button,input,select,summary,a{touch-action:manipulation}a,button,input,select,summary{outline-offset:4px}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--acc-text)}
 .skip{position:fixed;top:-80px;left:20px;z-index:5;background:var(--acc);color:var(--acc-ink);padding:10px 20px;border-radius:8px}.skip:focus{top:12px}
-.sidebar{position:fixed;inset:0 auto 0 0;width:236px;display:flex;flex-direction:column;background:var(--sidebar);border-right:1px solid var(--line);padding:30px 18px;z-index:2}
-.brand{display:flex;gap:12px;align-items:center;color:var(--fg);padding:0 10px 34px}.brand:hover{text-decoration:none}.brand b{display:block;font-size:18px;letter-spacing:-.5px}.brand small{display:block;color:var(--mute);font-size:12px;letter-spacing:1.4px}
+.sidebar{position:fixed;inset:0 auto 0 0;width:208px;display:flex;flex-direction:column;background:var(--sidebar);border-right:1px solid var(--line);padding:20px 12px;z-index:2}
+.brand{display:flex;gap:12px;align-items:center;color:var(--fg);padding:0 10px 22px}.brand:hover{text-decoration:none}.brand b{display:block;font-size:18px;letter-spacing:-.5px}.brand small{display:block;color:var(--mute);font-size:12px;letter-spacing:1.4px}
 .brand-mark{display:grid;place-items:center;width:36px;height:40px;border:1px solid var(--acc-text);border-radius:11px 11px 15px 15px;color:var(--acc-text);font-size:20px;font-weight:700}
-.nav-caption{font-size:12px;color:var(--mute);letter-spacing:1.8px;padding:0 14px 12px}.sidebar nav{display:grid;gap:6px}.nav-link{display:flex;gap:13px;align-items:center;color:var(--mute);padding:12px 14px;border:1px solid transparent;border-radius:9px;font-size:14px;font-weight:500}.nav-link:hover{background:var(--raised);color:var(--fg);text-decoration:none}.nav-link[aria-current=page]{background:color-mix(in srgb,var(--acc) 10%,var(--sidebar));border-color:color-mix(in srgb,var(--acc) 22%,var(--sidebar));color:var(--acc-text)}
+.nav-caption{font-size:12px;color:var(--mute);letter-spacing:1.8px;padding:0 14px 12px}.sidebar nav{display:grid;gap:6px}.nav-link{display:flex;gap:13px;align-items:center;color:var(--mute);padding:9px 12px;border:1px solid transparent;border-radius:9px;font-size:14px;font-weight:500}.nav-link:hover{background:var(--raised);color:var(--fg);text-decoration:none}.nav-link[aria-current=page]{background:color-mix(in srgb,var(--acc) 10%,var(--sidebar));border-color:color-mix(in srgb,var(--acc) 22%,var(--sidebar));color:var(--acc-text)}
 .icon{width:19px;height:19px;flex-shrink:0}.sidebar-foot{margin-top:auto;padding:25px 12px 0;border-top:1px solid var(--line)}.sidebar-foot p{font-size:12px;color:var(--mute);margin:12px 0 0}.sidebar-foot strong{font-size:14px;font-weight:500}.sidebar-foot .icon{vertical-align:middle;margin-right:8px;color:var(--acc-text)}
-.workspace{margin-left:236px;min-width:0}.topbar{height:78px;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:0 40px;border-bottom:1px solid var(--line)}.breadcrumb{color:var(--mute);font-size:14px;display:flex;gap:12px;min-width:0}.breadcrumb strong{color:var(--fg);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.topbar form{margin:0}.topbar button{background:transparent;min-height:36px;font-size:14px;padding:5px 14px}
-main{max-width:1440px;margin:0 auto;padding:36px 40px 64px;min-width:0}h1{font-size:28px;line-height:1.4;font-weight:650;letter-spacing:-.6px;margin:0 0 9px;overflow-wrap:anywhere}h2{font-size:18px;font-weight:600;margin:30px 0 12px;overflow-wrap:anywhere}h1 .tag{vertical-align:middle;letter-spacing:0}p{margin:10px 0 18px}main>h1+p.mute{margin-top:0;margin-bottom:28px;font-size:14px}h2 .mono{display:block;margin-top:4px;font-weight:400}
-.card{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:24px;margin:12px 0 24px;overflow-x:auto}.card>p:last-child{margin-bottom:0}.card>h2:first-child{margin-top:0}.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}.card-head h2{margin:0}.card-head .mute{font-size:13px}.table-card{padding:0}.table-card .card-head{padding:22px 24px 0}
-table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;padding:17px 16px;border-bottom:1px solid var(--line);vertical-align:middle}th{color:var(--mute);font-weight:500;font-size:13px;background:rgba(255,255,255,.018);white-space:nowrap}tr:last-child td{border-bottom:0}td:first-child,th:first-child{padding-left:24px}td:last-child,th:last-child{padding-right:24px}td .mute{font-size:13px;margin-top:3px}td b{font-weight:550}tr:hover td{background:rgba(255,255,255,.018)}td[colspan]{text-align:center;padding:40px 24px}.key-name{color:var(--fg);display:inline-flex;align-items:center;gap:11px;font-weight:600}.key-name:hover{color:var(--acc-text)}.key-avatar{display:grid;place-items:center;width:32px;height:32px;flex-shrink:0;border:1px solid var(--line);border-radius:9px;background:var(--raised);color:var(--mute);font-size:13px}
+.workspace{margin-left:208px;min-width:0}.topbar{height:58px;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:0 24px;border-bottom:1px solid var(--line)}.breadcrumb{color:var(--mute);font-size:14px;display:flex;gap:12px;min-width:0}.breadcrumb strong{color:var(--fg);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.topbar form{margin:0}.topbar button{background:transparent;min-height:36px;font-size:14px;padding:5px 14px}
+main{max-width:1440px;margin:0 auto;padding:22px 24px 40px;min-width:0}h1{font-size:25px;line-height:1.4;font-weight:650;letter-spacing:-.6px;margin:0 0 9px;overflow-wrap:anywhere}h2{font-size:18px;font-weight:600;margin:20px 0 10px;overflow-wrap:anywhere}h1 .tag{vertical-align:middle;letter-spacing:0}p{margin:8px 0 12px}main>h1+p.mute{margin-top:0;margin-bottom:16px;font-size:14px}h2 .mono{display:block;margin-top:4px;font-weight:400}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:10px 0 16px;overflow-x:auto}.card>p:last-child{margin-bottom:0}.card>h2:first-child{margin-top:0}.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.card-head h2{margin:0}.card-head .mute{font-size:13px}.table-card{padding:0}.table-card .card-head{padding:14px 16px 0}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:middle}th{color:var(--mute);font-weight:500;font-size:14px;background:rgba(255,255,255,.018);white-space:nowrap}tr:last-child td{border-bottom:0}td:first-child,th:first-child{padding-left:16px}td:last-child,th:last-child{padding-right:16px}td .mute{font-size:13px;margin-top:3px}td b{font-weight:550}tr:hover td{background:rgba(255,255,255,.018)}td[colspan]{text-align:center;padding:24px 16px}.key-name{color:var(--fg);display:inline-flex;align-items:center;gap:8px;font-weight:600}.key-name:hover{color:var(--acc-text)}.key-avatar{display:grid;place-items:center;width:28px;height:28px;flex-shrink:0;border:1px solid var(--line);border-radius:9px;background:var(--raised);color:var(--mute);font-size:13px}
 code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;overflow-wrap:anywhere}code{padding:2px 5px;background:var(--raised);border-radius:4px}pre{white-space:pre-wrap;overflow-wrap:anywhere}.mute{color:var(--mute)}.err{color:var(--bad)}.ok{color:var(--acc-text)}.warn{color:var(--warn)}
 .tag{display:inline-block;padding:3px 9px;border-radius:6px;font-size:12px;border:1px solid var(--line);color:var(--mute);margin:2px 5px 2px 0;white-space:nowrap}.tag.bad{color:var(--bad);background:rgba(255,157,157,.06)}.tag.warn{color:var(--warn);background:rgba(233,192,128,.06)}.tag.ok{color:var(--acc-text);border-color:color-mix(in srgb,var(--acc) 25%,var(--line));background:color-mix(in srgb,var(--acc) 7%,var(--card))}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}form.inline{display:inline-flex;gap:8px;align-items:center;margin:4px 8px 4px 0;flex-wrap:wrap}input,select,button,.button{font:inherit;font-size:14px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 13px;min-height:42px;max-width:100%}input[type=text],input[type=password]{min-width:200px}input::placeholder{color:#8f939e}select{appearance:none;min-width:150px;max-width:100%;text-overflow:ellipsis;padding-right:34px;background-image:linear-gradient(45deg,transparent 50%,var(--mute) 50%),linear-gradient(135deg,var(--mute) 50%,transparent 50%);background-position:calc(100% - 17px) 50%,calc(100% - 12px) 50%;background-size:5px 5px;background-repeat:no-repeat}button,.button{cursor:pointer;background:var(--raised);font-weight:550;display:inline-flex;justify-content:center;align-items:center;gap:8px;transition:background .15s,border-color .15s;white-space:nowrap}button:hover,.button:hover{border-color:#747883;background:#303238;text-decoration:none}button.primary,.button.primary{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}button.primary:hover,.button.primary:hover{filter:brightness(1.08)}button.danger{color:var(--bad);background:transparent}button.danger:hover{border-color:var(--bad);background:rgba(255,157,157,.06)}label.field{display:grid;gap:7px;flex:1;font-size:14px;color:var(--mute)}.create-form{align-items:end}.create-form button{margin-bottom:0}.helper{font-size:14px;color:var(--mute)}
-.flash{padding:15px 18px;border-radius:9px;margin:16px 0;border:1px solid var(--line);background:var(--card);font-size:14px;overflow-wrap:anywhere}.flash[role=status]{border-left:3px solid var(--acc-text)}.flash.e{border-left:3px solid var(--bad);color:var(--bad)}.key{font-size:16px;padding:20px;border:1px solid var(--acc-text);background:var(--bg);border-radius:9px;word-break:break-all;user-select:all}
-.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin:28px 0}.stat{border:1px solid var(--line);background:var(--card);border-radius:12px;padding:20px 22px}.stat-label{display:block;font-size:14px;color:var(--mute);margin-bottom:8px}.stat strong{font-size:30px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-1px}.stat.highlight strong{color:var(--acc-text)}.stat small{color:var(--mute);font-size:12px;margin-left:8px}.stat.highlight{border-top:2px solid var(--acc-text);padding-top:19px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}form.inline{display:inline-flex;gap:6px;align-items:center;margin:2px 6px 2px 0;flex-wrap:wrap}input,select,button,.button{font:inherit;font-size:14px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-height:36px;max-width:100%}input[type=text],input[type=password]{min-width:170px}input::placeholder{color:#8f939e}select{appearance:none;min-width:150px;max-width:100%;text-overflow:ellipsis;padding-right:34px;background-image:linear-gradient(45deg,transparent 50%,var(--mute) 50%),linear-gradient(135deg,var(--mute) 50%,transparent 50%);background-position:calc(100% - 17px) 50%,calc(100% - 12px) 50%;background-size:5px 5px;background-repeat:no-repeat}button,.button{cursor:pointer;background:var(--raised);font-weight:550;display:inline-flex;justify-content:center;align-items:center;gap:8px;transition:background .15s,border-color .15s;white-space:nowrap}button:hover,.button:hover{border-color:#747883;background:#303238;text-decoration:none}button.primary,.button.primary{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}button.primary:hover,.button.primary:hover{filter:brightness(1.08)}button.danger{color:var(--bad);background:transparent}button.danger:hover{border-color:var(--bad);background:rgba(255,157,157,.06)}label.field{display:grid;gap:7px;flex:1;font-size:14px;color:var(--mute)}.create-form{align-items:end}.create-form button{margin-bottom:0}.helper{font-size:14px;color:var(--mute)}
+.flash{padding:10px 14px;border-radius:8px;margin:12px 0;border:1px solid var(--line);background:var(--card);font-size:14px;overflow-wrap:anywhere}.flash[role=status]{border-left:3px solid var(--acc-text)}.flash.e{border-left:3px solid var(--bad);color:var(--bad)}.key{font-size:16px;padding:20px;border:1px solid var(--acc-text);background:var(--bg);border-radius:9px;word-break:break-all;user-select:all}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0}.stat{border:1px solid var(--line);background:var(--card);border-radius:9px;padding:12px 16px}.stat-label{display:block;font-size:14px;color:var(--mute);margin-bottom:4px}.stat strong{font-size:26px;line-height:1.3;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-1px}.stat.highlight strong{color:var(--acc-text)}.stat small{color:var(--mute);font-size:12px;margin-left:8px}.stat.highlight{border-top:2px solid var(--acc-text);padding-top:11px}
 .settings-section{max-width:900px}.settings-section>h2{margin-top:0}.appearance{display:flex;gap:28px;align-items:center;flex-wrap:wrap}.appearance-controls{flex:1;min-width:200px}.appearance-controls h3{font-size:16px;font-weight:550;margin:0 0 6px}.color-input{width:64px;height:44px;padding:4px;cursor:pointer;min-width:0}.color-form{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.color-form label{font-size:14px;color:var(--mute)}.theme-sample{width:220px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:16px;flex-shrink:0}.sample-bar{display:flex;gap:4px;padding-bottom:14px;border-bottom:1px solid var(--line)}.sample-bar i{display:block;width:5px;height:5px;border-radius:50%;background:var(--mute)}.sample-content{display:flex;gap:12px;padding-top:14px}.sample-nav{width:30px;border-radius:4px;background:color-mix(in srgb,var(--acc) 20%,var(--bg));border-left:2px solid var(--acc-text)}.sample-main{flex:1}.sample-main b{font-size:13px;display:block;margin-bottom:10px}.sample-main span{display:block;width:70px;padding:5px 8px;font-size:12px;text-align:center;background:var(--acc);color:var(--acc-ink);border-radius:5px}.color-details{border-top:1px solid var(--line);padding-top:18px;margin-top:22px}.color-details summary{cursor:pointer;color:var(--mute);font-size:14px}.color-details form{margin-top:14px}.reset{margin-top:18px}.reset button{font-size:13px;min-height:34px;padding:5px 10px;background:transparent}.empty{padding:38px 20px;text-align:center;color:var(--mute)}
 .login-shell{min-height:100vh;display:grid;place-items:center;padding:30px 20px;background:radial-gradient(ellipse at 50% 0%,#27292d,transparent 65%)}.login-main{max-width:460px;width:100%;padding:0}.login-main .brand{justify-content:center;padding:0 0 36px}.login-main .card{padding:32px;margin:0}.login-main h1{font-size:24px}.login-main form{display:grid;gap:18px;margin-top:26px}.login-main input{width:100%;min-width:0}.login-main .helper{margin-top:8px}.login-foot{text-align:center;font-size:12px;color:var(--mute);margin-top:24px}
-.view-switch{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px}.group-tools{padding:0 24px 18px;border-bottom:1px solid var(--line)}.secret-group .card-head h2{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.secret-group .group-tools .inline{max-width:100%}.secret-group select{min-width:190px}
+.view-switch{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px}.group-tools{padding:0 16px 12px;border-bottom:1px solid var(--line)}.secret-group .card-head h2{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.secret-group .group-tools .inline{max-width:100%}.secret-group select{min-width:190px}
 @media(max-width:760px){.group-tools{padding:0 18px 16px}.group-tools .inline{display:flex;margin:8px 0}.group-tools select{flex:1;min-width:0}.group-tools button{min-width:90px}.view-switch .button{flex:1;font-size:13px}.secret-group .card-head h2{font-size:17px}}
-@media(min-width:1600px){main{padding-top:48px}.stats{gap:20px}}
-@media(max-width:1100px){.sidebar{width:204px;padding-left:12px;padding-right:12px}.workspace{margin-left:204px}main{padding:28px 24px 50px}.topbar{padding:0 24px}.stats{gap:10px}.stat{padding:18px 15px}.stat.highlight{padding-top:17px}.stat small{display:none}}
-@media(max-width:760px){.sidebar{position:static;width:auto;padding:18px 18px 12px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0 0 18px}.brand small{display:none}.brand-mark{width:28px;height:32px;font-size:16px}.brand b{font-size:16px}.nav-caption,.sidebar-foot{display:none}.sidebar nav{display:flex;gap:5px;overflow-x:auto}.nav-link{padding:9px 11px;white-space:nowrap;gap:7px;font-size:14px}.nav-link .icon{width:16px;height:16px}.workspace{margin-left:0}.topbar{height:58px;padding:0 20px}main{padding:26px 20px 40px}h1{font-size:24px}.stats{grid-template-columns:repeat(2,minmax(0,1fr));margin:22px 0}.stat{padding:16px}.stat.highlight{padding-top:15px}.stat strong{font-size:27px}.card{padding:18px}.table-card{padding:0}.table-card .card-head{padding:18px 18px 0}input[type=text],input[type=password]{min-width:0}.row>input,.row>select,.row>label.field{width:100%;flex-basis:100%}.row>button{width:100%}.card-head{flex-wrap:wrap}.card-head .mute{font-size:12px}.theme-sample{width:100%;max-width:280px}.appearance{gap:22px}th,td{padding:14px 12px}td:first-child,th:first-child{padding-left:18px}td:last-child,th:last-child{padding-right:18px}.table-card table{min-width:580px}.breadcrumb{font-size:13px}.login-main .card{padding:26px}.login-main{padding:0}}
+@media(min-width:1600px){main{padding-top:24px}}
+@media(max-width:1100px){.sidebar{width:196px;padding-left:12px;padding-right:12px}.workspace{margin-left:196px}main{padding:22px 20px 40px}.topbar{padding:0 24px}.stats{gap:10px}.stat{padding:12px}.stat.highlight{padding-top:11px}.stat small{display:none}}
+@media(max-width:760px){.sidebar{position:static;width:auto;padding:12px 14px 10px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0 0 12px}.brand small{display:none}.brand-mark{width:28px;height:32px;font-size:16px}.brand b{font-size:16px}.nav-caption,.sidebar-foot{display:none}.sidebar nav{display:flex;gap:5px;overflow-x:auto}.nav-link{padding:9px 11px;white-space:nowrap;gap:7px;font-size:14px}.nav-link .icon{width:16px;height:16px}.workspace{margin-left:0}.topbar{height:50px;padding:0 16px}main{padding:18px 14px 32px}h1{font-size:24px}.stats{grid-template-columns:repeat(2,minmax(0,1fr));margin:14px 0}.stat{padding:12px}.stat.highlight{padding-top:11px}.stat strong{font-size:24px}.card{padding:18px}.table-card{padding:0}.table-card .card-head{padding:18px 18px 0}input[type=text],input[type=password]{min-width:0}.row>input,.row>select,.row>label.field{width:100%;flex-basis:100%}.row>button{width:100%}.card-head{flex-wrap:wrap}.card-head .mute{font-size:12px}.theme-sample{width:100%;max-width:280px}.appearance{gap:22px}th,td{padding:14px 12px}td:first-child,th:first-child{padding-left:18px}td:last-child,th:last-child{padding-right:18px}.table-card table{min-width:580px}.breadcrumb{font-size:13px}.login-main .card{padding:26px}.login-main{padding:0}}
+.key-tools{max-width:100%;gap:6px}.key-tools .key-value{flex:1 1 280px;min-width:0;width:100%;font-size:14px}.key-tools .key-value[hidden]{display:none}.copy-status{font-size:13px;overflow-wrap:anywhere}button:disabled{opacity:.65;cursor:wait}
+@media(max-width:760px){.key-tools button{min-height:40px}.card{padding:14px}.group-tools{padding:0 14px 10px}.card.table-card{padding:0}.table-card .card-head{padding:12px 14px 0}td:first-child,th:first-child{padding-left:14px}td:last-child,th:last-child{padding-right:14px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 """
 
@@ -488,14 +492,23 @@ def page(title: str, body: str, s: Optional[dict]) -> str:
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta name=theme-color content='#18191b'>"
             "<title>%s · bw-gateway 管理</title><style>%s%s</style></head><body>"
-            "%s<main id=content%s>%s%s%s</main>%s</body></html>"
+            "%s<main id=content%s>%s%s%s</main>%s%s</body></html>"
             % (esc(title), CSS, theme_css(), shell if s is not None else '<div class=login-shell>',
                "" if s is not None else " class=login-main", "" if s is not None else brand,
-               flash, body, "</div>"))
+               flash, body, "</div>", '<script src="/assets/admin.js" defer></script>' if s is not None else ""))
 
 
 def csrf_field(s: dict) -> str:
     return "<input type=hidden name=csrf value='%s'>" % esc(s["csrf"])
+
+
+def key_controls(s: dict, name: str, key: str = "", detail: bool = False) -> str:
+    return ("<form class='inline key-tools' method=post action='/agent/%s/key' data-key-copy>%s"
+            "<input class='mono key-value' type=%s value='%s' aria-label='网关密钥' readonly autocomplete=off%s>"
+            "<button type=submit data-copy>复制 key</button>%s"
+            "<span class='mute copy-status' role=status aria-live=polite></span></form>"
+            % (quote(name), csrf_field(s), "password" if key else "text", esc(key), "" if key else " hidden",
+               '<button type=button data-reveal aria-pressed=false>显示 key</button>' if detail else ""))
 
 
 def btn(s: dict, op: str, label: str, fields: Dict[str, str], cls: str = "", confirm_back: str = "") -> str:
@@ -599,9 +612,11 @@ def overview(request: Request):
         rule = ", ".join(a["patterns"]) if a["patterns"] else ""
         rows += ("<tr><td><a class=key-name href='/agent/%s'><span class=key-avatar aria-hidden=true>%s</span>%s</a>"
                  "<div class=mute>%s</div></td><td>%s</td>"
-                 "<td><b>%d</b> <span class=mute>项绑定</span></td><td class=mono>%s</td></tr>"
+                 "<td><b>%d</b> <span class=mute>项绑定</span></td><td><div class=mono>%s</div>%s</td></tr>"
                  % (quote(a["name"]), esc(a["name"][:2].upper()), esc(a["name"]), esc(a["note"]),
-                    status_tags(a), n, esc(rule) or '<span class=mute>仅按面板绑定授权</span>'))
+                    status_tags(a), n, esc(rule) or '<span class=mute>仅按面板绑定授权</span>',
+                    key_controls(s, a["name"]) if a["copyable"] else
+                    ('<span class=mute>旧 key，更换后可复制</span>' if a["source"] == "panel" else "")))
     if not rows:
         rows = "<tr><td colspan=4 class=mute>还没有网关 key。使用下方表单创建第一把 key，再绑定它需要的机密。</td></tr>"
     warn = ""
@@ -622,14 +637,14 @@ def overview(request: Request):
     body = ("<h1>网关 key 与授权</h1><p class=mute>集中管理每把 key 的访问范围，让机密只向需要它的使用方开放。</p>"
             "%s%s%s<div class='card table-card'><div class=card-head><h2>全部网关 key</h2>"
             "<span class=mute>点击名称管理授权</span></div><table><tr><th>网关 key</th><th>状态 / 来源</th><th>面板绑定</th>"
-            "<th>配置文件规则</th></tr>%s</table></div>"
+            "<th>规则 / 凭证</th></tr>%s</table></div>"
             "<div class=card><h2>新建网关 key</h2><p class=helper>为新的使用方分配独立凭证，按需开放访问权限。</p>"
             "<form method=post action='/do' class='row create-form'>%s"
             "<input type=hidden name=op value=create>"
             "<label class=field>Key 名称<input type=text name=name placeholder='例如 muse 或 production-ci' required pattern='[a-z0-9][a-z0-9_-]{0,39}' maxlength=40></label>"
             "<label class=field>备注（可选）<input type=text name=note placeholder='用途或负责人' maxlength=200></label>"
             "<button class=primary>生成 key</button></form>"
-            "<p class=helper>新 key 默认没有读取权限，生成后需绑定 UUID。凭证仅显示一次。</p></div>"
+            "<p class=helper>新 key 默认没有读取权限，生成后需绑定 UUID。凭证会保存，可随时在面板复制。</p></div>"
             % (stats, warn, orphan, rows, csrf_field(s)))
     return HTMLResponse(page("网关 key 与授权", body, s))
 
@@ -696,6 +711,10 @@ def agent_page(name: str, request: Request):
                  "<input type=text name=note value='%s' aria-label='Key 备注' placeholder='备注'><button>保存备注</button></form>"
                  % (csrf_field(s), esc(name), esc(back), esc(a["note"])))
     env_info = ""
+    credential = ""
+    if a["source"] == "panel":
+        credential = (key_controls(s, name, detail=True) if a["copyable"] else
+                      "<p class=helper>旧 key 仅保存了哈希，无法恢复原值。点击「更换 key」后即可随时复制，已有授权会保留。</p>")
     if a["source"] == "env":
         env_info = ("<p class=mute>这把 key 写在 <code>/etc/bw-gateway/env</code>，规则：<code>%s</code>。"
                     "面板绑定会叠加在规则之上；更换或删除 key 需要在 VM 上改配置文件。</p>"
@@ -704,12 +723,12 @@ def agent_page(name: str, request: Request):
             env_info += ("<p class=warn>这把 key 是 by-uuid：拿到任何 UUID 都能读，下面的绑定只是记录，不构成限制。</p>")
 
     body = ("<p class=helper><a href='/'>全部网关 key</a> / 授权详情</p><h1>%s %s</h1>%s"
-            "<div class=card>%s<div class=row style='margin-top:10px'>%s</div></div>"
+            "<div class=card>%s%s<div class=row style='margin-top:10px'>%s</div></div>"
             "<h2>已绑定（%d）</h2><div class='card table-card'><table><tr><th>类型</th><th>名字 / UUID</th><th>绑定时间</th>"
             "<th>操作</th></tr>%s</table></div>"
             "<h2>绑定新的 UUID</h2><div class=card>%s<p class=mute>绑定项目时，这把 key 能读项目里现在和以后的所有机密。"
             "改动立即生效，持有这把 key 的一方可用 <code>GET /v1/secrets</code> 查看它能读什么。</p></div>"
-            % (esc(name), status_tags(a), env_info, note_form, actions, len(a["grants"]), grows, picker))
+            % (esc(name), status_tags(a), env_info, credential, note_form, actions, len(a["grants"]), grows, picker))
     if index is not None and not reads_everything(a):
         group_rows = "".join(
             "<tr><td><b>%s</b></td><td>%d / %d</td><td>%s</td></tr>" % (
@@ -876,11 +895,34 @@ def action_log(request: Request):
 
 
 def show_key(s: dict, name: str, key: str, verb: str) -> HTMLResponse:
-    body = ("<h1>%s的 key：%s</h1><div class=card><p><b class=warn>只显示这一次。</b>关掉页面后无法再看到，丢了只能更换。</p>"
-            "<div class='key mono'>%s</div>"
+    body = ("<h1>%s的 key：%s</h1><div class=card><p>密钥已保存，可随时在列表或详情页复制。</p>"
+            "%s<noscript><p>请选择下方密钥并复制：</p><div class='key mono'>%s</div></noscript>"
             "<p class=mute>交给使用方时，请对方放进环境变量 <code>BW_GATEWAY_KEY</code>；不要贴在聊天或代码里。同一把 key 给一个还是多个使用方，由你决定。</p>"
-            "<p><a class='button primary' href='/agent/%s'>绑定 UUID</a></p></div>" % (esc(verb), esc(name), esc(key), quote(name)))
+            "<p><a class='button primary' href='/agent/%s'>管理授权</a></p></div>"
+            % (esc(verb), esc(name), key_controls(s, name, key, detail=True), esc(key), quote(name)))
     return HTMLResponse(page("新 key", body, s))
+
+
+@app.get("/assets/admin.js")
+def admin_script():
+    return Response(Path(__file__).with_name("static").joinpath("admin.js").read_text(),
+                    media_type="application/javascript")
+
+
+@app.post("/agent/{name}/key")
+async def copy_key(name: str, request: Request):
+    s = require(request, await form(request))
+    entry = G.agent_entry(STORE.data(), name)
+    if entry is None or not entry.get("hash"):
+        raise HTTPException(status_code=404, detail="没有这把面板 key")
+    key = entry.get("key", "") if name not in env_agents() else ""
+    if not key:
+        raise HTTPException(status_code=409, detail="这把 key 仅保存了哈希，更换后才能复制")
+    if not hmac.compare_digest(gw.hash_key(key), entry["hash"]):
+        raise HTTPException(status_code=409, detail="密钥记录不一致，请更换 key")
+    if "application/json" in request.headers.get("accept", ""):
+        return JSONResponse({"key": key})
+    return show_key(s, name, key, "已保存")
 
 
 @app.post("/do")
@@ -900,9 +942,9 @@ async def do(request: Request):
             if digest in gw.AGENTS:
                 raise G.GrantError("key 冲突，请重试")
             if op == "create":
-                STORE.update(lambda d: G.create_agent(d, name, digest, f.get("note", "").strip()[:200], env))
+                STORE.update(lambda d: G.create_agent(d, name, digest, f.get("note", "").strip()[:200], env, key))
                 return show_key(s, name, key, "新建")
-            STORE.update(lambda d: G.rotate_key(d, name, digest))
+            STORE.update(lambda d: G.rotate_key(d, name, digest, key))
             return show_key(s, name, key, "更换后")
         name = G.check_name(f.get("agent")) if op != "setting" else ""
         if op in ("disable", "enable"):
