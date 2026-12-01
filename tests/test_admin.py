@@ -408,3 +408,16 @@ def test_broad_keys_not_on_binding_page(env):
     assert "不在下表中：chat" in page
     assert "value='chat'" not in page and "value='muse'" in page
     assert "chat · by-uuid" not in page
+
+
+def test_csp_lets_logout_reach_access_team_domain(access, env):
+    # Chrome applies form-action to redirects after a form post: the logout
+    # chain ends on the team domain, so it must be allowed.
+    _, token, remote, local, _ = access
+    csp = remote(token()).get("/login").headers["content-security-policy"]
+    assert "form-action 'self' https://" + TEAM + ";" in csp
+
+
+def test_csp_local_only_without_access(env):
+    _, adm, _, _ = env
+    assert "form-action 'self';" in adm.get("/login").headers["content-security-policy"]
