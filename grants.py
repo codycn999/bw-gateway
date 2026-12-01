@@ -17,7 +17,8 @@ without a restart.
                                 "note": "...", "created": "<iso time>"}}
         }
       },
-      "settings": {"access_skip_password": true|false},          # admin panel options
+      "settings": {"access_skip_password": true|false,
+                   "accent_color": "#b4ed72"},                  # admin panel options
       "log": [{"at", "action", "agent", "target", "detail"}]   # newest last
     }
 

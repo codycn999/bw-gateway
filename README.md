@@ -147,6 +147,16 @@ the verified Google account alone opens the panel. Panel access then rests on
 that Google account (keep 2-step verification on) and on the Access policy.
 Loopback / SSH access still asks for the password.
 
+### Panel appearance
+
+The admin panel uses a dark gray theme. On **设置 → 外观与强调色**, choose
+an accent with the color picker or enter a six-digit HEX value (for example,
+`#7c9cff`), then save. The accent applies to navigation, primary actions and
+binding indicators on every page, including login. Button and link text
+automatically adjust for contrast. **恢复默认强调色** restores the default green.
+The preference is shared by all administrators, persists in `grants.json`
+under `settings.accent_color`, and takes effect without restarting the service.
+
 ## Limits and logging
 
 - 60 requests per key per minute (`GATEWAY_RATE_PER_MIN`).

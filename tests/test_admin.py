@@ -421,3 +421,66 @@ def test_csp_lets_logout_reach_access_team_domain(access, env):
 def test_csp_local_only_without_access(env):
     _, adm, _, _ = env
     assert "form-action 'self';" in adm.get("/login").headers["content-security-policy"]
+
+
+def test_accent_setting_persists_across_sessions_and_pages(env):
+    _, adm, adminmod, tmp = env
+    csrf = login(adm)
+    do(adm, csrf, op="setting", key="accent_color", value="#7C9CFF", back="/settings")
+    saved = json.loads((tmp / "state" / "grants.json").read_text())
+    assert saved["settings"]["accent_color"] == "#7c9cff"
+    assert saved["log"][-1]["target"] == "accent_color"
+    # Reopen the persisted store, as a restarted admin process would.
+    adminmod.STORE = G.GrantStore(str(tmp / "state" / "grants.json"))
+    for path in ("/", "/secrets", "/agent/chat", "/log", "/settings"):
+        assert "--acc:#7c9cff;" in adm.get(path).text
+    adm.post("/logout", data={"csrf": csrf})
+    assert "--acc:#7c9cff;" in adm.get("/login").text
+    csrf = login(adm)
+    do(adm, csrf, op="setting", key="accent_color", value=adminmod.DEFAULT_ACCENT)
+    assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
+
+
+@pytest.mark.parametrize("value", ["#fff", "red", "#123456;}", "</style><script>alert(1)</script>", "#123456\ncolor:red", ""])
+def test_accent_setting_rejects_invalid_css(env, value):
+    _, adm, adminmod, _ = env
+    csrf = login(adm)
+    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    do(adm, csrf, op="setting", key="accent_color", value=value, back="/settings")
+    page = adm.get("/settings").text
+    assert "强调色格式不正确" in page
+    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
+
+
+def test_accent_setting_requires_login_and_csrf(env):
+    _, adm, adminmod, _ = env
+    fields = {"op": "setting", "key": "accent_color", "value": "#112233"}
+    assert adm.post("/do", data=fields).status_code == 303
+    login(adm)
+    assert adm.post("/do", data=fields).status_code == 403
+    assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
+
+
+@pytest.mark.parametrize("color", ["#000000", "#ffffff", "#0000ff", "#ff0000", "#777777"])
+def test_custom_accent_has_readable_text(env, color):
+    _, _, adminmod, _ = env
+    adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", color))
+    css = adminmod.theme_css()
+    ink = re.search(r"--acc-ink:(#[0-9a-f]{6})", css).group(1)
+    text = re.search(r"--acc-text:(#[0-9a-f]{6})", css).group(1)
+
+    def lum(hex_color):
+        return adminmod.luminance([int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)])
+
+    button_lums = sorted((lum(ink), lum(color)))
+    assert (button_lums[1] + 0.05) / (button_lums[0] + 0.05) >= 4.5
+    assert (lum(text) + 0.05) / (lum("#242424") + 0.05) >= 4.5
+
+
+@pytest.mark.parametrize("value", ["</style>", None, 123, ["#123456"]])
+def test_invalid_stored_accent_falls_back(env, value):
+    _, adm, adminmod, _ = env
+    adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", value))
+    assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
+    assert adm.get("/login").status_code == 200
