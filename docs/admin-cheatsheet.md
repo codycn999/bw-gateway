@@ -14,7 +14,7 @@ gcloud compute ssh <VM名> -- -N -L 8081:127.0.0.1:8081
 
 配置了 Cloudflare Access（Google 登录）之后，也可以直接打开 `https://bw-admin.<你的域名>`：先用 Google 账号登录，再输入管理员密码。SSH 方式照样能用。
 
-想省掉 Google 登录之后的密码这一步：在 `/etc/bw-gateway/env` 加一行 `GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD=1`，再执行 `sudo systemctl restart bw-gateway-admin`。之后只靠 Google 账号把关（务必开启两步验证）；SSH 方式仍要密码。
+Google 登录后是否还要输管理员密码，在面板的 **设置** 页切换，立即生效（env 里的 `GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD` 只是默认值）。关闭密码后只靠 Google 账号把关（务必开启两步验证）；SSH 方式始终要密码。退出时会同时退出 Cloudflare Access 登录。
 
 - **Agent 与授权**：所有 key；点名字进去绑定 / 解绑 / 调换 / 停用
 - **按机密查看**：每个机密现在被哪些 agent 能读

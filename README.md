@@ -142,7 +142,7 @@ password is still required, and a session only works for the identity
 (or the local connection) it was opened from. Without these settings, every
 proxied request gets 403 and the SSH port-forward is the only way in.
 
-`GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD=1` drops the password for Access logins:
+The panel's Settings page (or the default `GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD=1`) drops the password for Access logins:
 the verified Google account alone opens the panel. Panel access then rests on
 that Google account (keep 2-step verification on) and on the Access policy.
 Loopback / SSH access still asks for the password.

@@ -17,6 +17,7 @@ without a restart.
                                 "note": "...", "created": "<iso time>"}}
         }
       },
+      "settings": {"access_skip_password": true|false},          # admin panel options
       "log": [{"at", "action", "agent", "target", "detail"}]   # newest last
     }
 
@@ -244,6 +245,11 @@ def move(d: dict, src: str, dst: str, target: str, env_names) -> None:
     del s["grants"][target]
     t["grants"][target] = dict(g, created=now_iso(), moved_from=src)
     _log(d, "move", dst, target, "从 %s 调换过来 (%s)" % (src, g.get("label", "")))
+
+
+def set_setting(d: dict, key: str, value) -> None:
+    d.setdefault("settings", {})[key] = value
+    _log(d, "setting", "", key, str(value))
 
 
 def agent_entry(d: dict, name: str) -> Optional[dict]:
