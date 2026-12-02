@@ -85,3 +85,22 @@ document.addEventListener("click", async (event) => {
     button.disabled = false;
   }
 });
+
+// Toolbar filter for tables (keys, log): hides rows that do not match.
+document.addEventListener("input", (event) => {
+  const input = event.target.closest("[data-filter]");
+  if (!input) return;
+  const table = document.getElementById(input.dataset.filter);
+  if (!table) return;
+  const query = input.value.trim().toLowerCase();
+  let shown = 0;
+  let total = 0;
+  for (const row of table.querySelectorAll("tr[data-row]")) {
+    const match = !query || row.textContent.toLowerCase().includes(query);
+    row.hidden = !match;
+    total += 1;
+    if (match) shown += 1;
+  }
+  const status = input.parentElement.querySelector(".filter-empty");
+  if (status) status.textContent = query ? `${shown} / ${total}` : "";
+});

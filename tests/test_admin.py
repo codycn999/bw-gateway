@@ -977,3 +977,29 @@ def test_group_operation_failure_rolls_back_all_members(env, named_groups, monke
     assert "test batch failure" in adm.get("/secrets").text
     assert (tmp / "state" / "grants.json").read_bytes() == before
     assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before_data
+
+
+def test_theme_setting(env):
+    _, adm, adminmod, _ = env
+    csrf = login(adm)
+    assert "data-theme=system" in adm.get("/").text
+    do(adm, csrf, op="setting", key="theme", value="light", back="/settings")
+    for path in ("/", "/secrets", "/log", "/settings"):
+        assert "data-theme=light" in adm.get(path).text
+    adm.post("/logout", data={"csrf": csrf})
+    assert "data-theme=light" in adm.get("/login").text
+    csrf = login(adm)
+    do(adm, csrf, op="setting", key="theme", value="</style>", back="/settings")
+    page = adm.get("/settings").text
+    assert "未知主题" in page and "data-theme=light" in page
+    adminmod.STORE.update(lambda d: G.set_setting(d, "theme", ["dark"]))
+    assert adminmod.theme_mode() == adminmod.DEFAULT_THEME
+
+
+@pytest.mark.parametrize("color", ["#ffffff", "#b4ed72", "#ffff00", "#000000"])
+def test_accent_readable_on_light_theme(env, color):
+    _, _, adminmod, _ = env
+    adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", color))
+    strong = re.search(r"--acc-strong:(#[0-9a-f]{6})", adminmod.theme_css()).group(1)
+    lum = adminmod.luminance([int(strong[i:i + 2], 16) / 255 for i in (1, 3, 5)])
+    assert 1.05 / (lum + 0.05) >= 4.5
