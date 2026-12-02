@@ -165,7 +165,7 @@ def test_move_between_agents(env):
     do(adm, csrf, op="move", agent="a1", to="a2", target=DB_ID)
     assert gw.get("/v1/value/" + DB_ID, headers=bearer(k1)).status_code == 404
     assert gw.get("/v1/value/" + DB_ID, headers=bearer(k2)).text == "db-pass"
-    assert "从 a1 调换" in adm.get("/agent/a2").text
+    assert "从 a1 转移" in adm.get("/agent/a2").text
 
 
 def test_env_agent_grants_and_disable(env):
@@ -708,7 +708,7 @@ def test_name_prefix_groups_and_project_view(env, named_groups):
     assert "按名称前缀" in page and "组绑定" in page and "未分组" in page
     assert page.count("<b>ops/token</b>") == 2
     assert "组绑定" in adm.get("/agent/muse").text
-    assert "整个项目绑定给" in adm.get("/secrets?group=project").text
+    assert "整个项目绑定" in adm.get("/secrets?group=project").text
     for secret in SECRETS.values():
         assert len(secret.value) < 4 or secret.value not in page
     assert not any(call in FakeSecrets.calls for call in ("get", "get_by_ids"))

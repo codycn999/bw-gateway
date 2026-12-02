@@ -368,7 +368,7 @@ def group_actions(s: dict, prefix: str, members: List[dict], agents: List[dict],
                 " · 已停用" if a["disabled"] else "") for a in eligible)
             forms += ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value='%s'>"
                       "<input type=hidden name=prefix value='%s'><input type=hidden name=back value='%s'>"
-                      "<select name=agent aria-label='%s的网关 key' required><option value=''>选择网关 key</option>%s</select>"
+                      "<select name=agent aria-label='%s的网关 key' required><option value=''>网关 key</option>%s</select>"
                       "<button class='%s'>%s</button></form>"
                       % (csrf_field(s), op, esc(prefix), esc(back), label, options,
                          "primary" if bind else "danger", label))
@@ -629,6 +629,9 @@ label.field{display:grid;gap:8px;flex:1;font-size:14px;font-weight:500;color:var
 .hint{position:relative;display:inline-flex;align-items:center;vertical-align:-2px;margin-left:6px;color:var(--muted-foreground);cursor:help;border-radius:999px;font-weight:400;letter-spacing:0}.hint:hover,.hint.open{color:var(--foreground)}.hint:focus-visible{box-shadow:0 0 0 3px color-mix(in oklab,var(--ring) 50%,transparent)}.hint>.icon{width:15px;height:15px}
 .hint-tip{display:none;position:absolute;top:calc(100% + 8px);left:-10px;z-index:40;width:max-content;max-width:min(340px,calc(100vw - 48px));padding:8px 12px;border-radius:8px;background:var(--foreground);color:var(--background);font-size:12.5px;line-height:1.55;font-weight:400;text-align:left;white-space:normal;box-shadow:var(--shadow-sm);cursor:auto}.hint-tip code{background:color-mix(in oklab,var(--background) 18%,transparent);color:inherit}
 .hint:hover>.hint-tip,.hint:focus>.hint-tip,.hint.open>.hint-tip{display:block}.view-switch+.hint{vertical-align:12px;margin-left:10px}
+.row-actions{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap}.row-actions>form.inline{margin:0}
+.row-menu>summary{list-style:none}.row-menu>summary::-webkit-details-marker{display:none}.menu-trigger{display:inline-grid;place-items:center;width:32px;height:32px;border-radius:8px;cursor:pointer;color:var(--muted-foreground);font-size:18px;line-height:1;border:1px solid transparent}.menu-trigger:hover,.row-menu[open]>.menu-trigger{background:var(--accent);color:var(--foreground)}
+.menu-panel{margin-top:6px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card);box-shadow:var(--shadow-sm);min-width:260px}.menu-title{font-size:12px;font-weight:500;color:var(--muted-foreground);margin-bottom:8px}.menu-panel form.inline{margin:0}.menu-panel p{font-size:12px;margin:8px 0 0}
 .empty{padding:40px 20px;text-align:center;color:var(--muted-foreground)}
 /* Login */
 .login-shell{min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--muted)}.login-main{max-width:400px;width:100%;padding:0}.login-main .brand{justify-content:center;padding:0 0 24px;background:transparent}.login-main .card{padding:28px;margin:0;box-shadow:var(--shadow-sm)}.login-main h1{font-size:20px;justify-content:center}.login-main .card>.helper{text-align:center;margin:4px 0 0}.login-main form{display:grid;gap:16px;margin-top:24px}.login-main input{width:100%;min-width:0}.login-main button{width:100%}.login-foot{text-align:center;font-size:12px;color:var(--muted-foreground);margin-top:20px}
@@ -749,7 +752,7 @@ def agent_select(name: str, exclude: str = "") -> str:
     opts = "".join("<option value='%s'>%s</option>" % (esc(a["name"]), esc(a["name"]))
                    for a in all_agents()
                    if a["name"] != exclude and not a["disabled"] and not reads_everything(a))
-    return "<select name='%s' aria-label='选择网关 key' required><option value=''>选择网关 key</option>%s</select>" % (esc(name), opts)
+    return "<select name='%s' aria-label='网关 key' required><option value=''>网关 key</option>%s</select>" % (esc(name), opts)
 
 
 def status_tags(a: dict) -> str:
@@ -894,16 +897,21 @@ def agent_page(name: str, request: Request):
 
     grows = ""
     for target, g in sorted(a["grants"].items(), key=lambda kv: (kv[1].get("kind", ""), kv[1].get("label", ""))):
-        moved = (" <span class=mute>· 从 %s 调换</span>" % esc(g["moved_from"])) if g.get("moved_from") else ""
+        moved = (" <span class=mute>· 从 %s 转移</span>" % esc(g["moved_from"])) if g.get("moved_from") else ""
         stale = ""
         if index is not None and describe(target, index, pnames) is None:
             stale = " <span class='tag bad'>机器账户已看不到</span>"
-        move_form = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=move>"
+        # Rarely used, so it lives in the row's "⋯" menu (shadcn tasks style).
+        move_form = ("<details class=row-menu><summary class=menu-trigger aria-label='更多操作' title='更多操作'>"
+                     "<span aria-hidden=true>⋯</span></summary><div class=menu-panel>"
+                     "<div class=menu-title>转移给其他网关 key</div>"
+                     "<form class=inline method=post action='/do'>%s<input type=hidden name=op value=move>"
                      "<input type=hidden name=agent value='%s'><input type=hidden name=target value='%s'>"
-                     "<input type=hidden name=back value='%s'>%s<button>调换</button></form>"
+                     "<input type=hidden name=back value='%s'>%s<button>转移</button></form>"
+                     "<p class=mute>原 key 立即失去这项授权，目标 key 立即获得。</p></div></details>"
                      % (csrf_field(s), esc(name), esc(target), esc(back), agent_select("to", exclude=name)))
         grows += ("<tr><td>%s</td><td><b>%s</b>%s%s<div class='mono mute'>%s</div><div class=mute>%s</div></td>"
-                  "<td class=mute>%s</td><td>%s%s</td></tr>"
+                  "<td class=mute>%s</td><td><div class=row-actions>%s%s</div></td></tr>"
                   % ("项目" if g.get("kind") == "project" else "机密", esc(g.get("label", "")), stale, moved,
                      esc(target), esc(g.get("note", "")), esc(fmt_time(g.get("created", ""))),
                      btn(s, "revoke", "解绑", {"agent": name, "target": target}, "danger", back), move_form))
@@ -1042,7 +1050,7 @@ def by_secret(request: Request):
         for sec in sorted(members, key=lambda x: (x["key"], x["id"])):
             grant_form = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
                           "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
-                          "%s<button>绑定给</button></form>"
+                          "%s<button>绑定</button></form>"
                           % (csrf_field(s), esc(sec["id"]), esc(back), agent_select("agent")))
             projects = "、".join(pnames.get(p, p) for p in sec["project_ids"]) or "无项目"
             rows += ("<tr><td><b>%s</b><div class='mono mute'>%s</div><div class=mute>项目：%s</div></td>"
@@ -1061,7 +1069,7 @@ def by_secret(request: Request):
         if group:
             actions = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
                        "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
-                       "%s<button>整个项目绑定给</button></form>" % (csrf_field(s), esc(group), esc(back), agent_select("agent")))
+                       "%s<button>整个项目绑定</button></form>" % (csrf_field(s), esc(group), esc(back), agent_select("agent")))
         body += ("<section class='card table-card secret-group' aria-label='%s'><div class=card-head><h2>%s</h2>"
                  "<span class=mute>%d 个机密</span></div><div class=group-tools>%s</div>"
                  "%s</section>"
@@ -1130,7 +1138,7 @@ def settings_page(request: Request):
 
 ACTION_NAMES = {"grant_group": "分组绑定", "revoke_group": "分组解绑",
                 "setting": "设置","create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
-                "grant": "绑定", "revoke": "解绑", "move": "调换", "note": "备注", "rename": "修改名称"}
+                "grant": "绑定", "revoke": "解绑", "move": "转移", "note": "备注", "rename": "修改名称"}
 
 
 @app.get("/log", response_class=HTMLResponse)
@@ -1297,7 +1305,7 @@ async def do(request: Request):
             target = G.check_uuid(f.get("target"))
             dst = G.check_name(f.get("to"))
             STORE.update(lambda d: G.move(d, name, dst, target, env))
-            msg = "已把 %s 从 %s 调换给 %s" % (target, name, dst)
+            msg = "已把 %s 从 %s 转移给 %s" % (target, name, dst)
         else:
             raise G.GrantError("未知操作")
         s["flash"].append(("i", msg))
