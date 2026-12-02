@@ -310,7 +310,7 @@ def move(d: dict, src: str, dst: str, target: str, env_names) -> None:
         raise GrantError("%s 已经绑定了 %s" % (dst, target))
     del s["grants"][target]
     t["grants"][target] = dict(g, created=now_iso(), moved_from=src)
-    _log(d, "move", dst, target, "从 %s 调换过来 (%s)" % (src, g.get("label", "")))
+    _log(d, "move", dst, target, "从 %s 转移过来 (%s)" % (src, g.get("label", "")))
 
 
 def set_setting(d: dict, key: str, value) -> None:

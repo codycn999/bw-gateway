@@ -165,7 +165,7 @@ def test_move_between_agents(env):
     do(adm, csrf, op="move", agent="a1", to="a2", target=DB_ID)
     assert gw.get("/v1/value/" + DB_ID, headers=bearer(k1)).status_code == 404
     assert gw.get("/v1/value/" + DB_ID, headers=bearer(k2)).text == "db-pass"
-    assert "从 a1 调换" in adm.get("/agent/a2").text
+    assert "从 a1 转移" in adm.get("/agent/a2").text
 
 
 def test_env_agent_grants_and_disable(env):
@@ -656,20 +656,18 @@ def test_accent_setting_requires_login_and_csrf(env):
     assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
 
 
-@pytest.mark.parametrize("color", ["#000000", "#ffffff", "#0000ff", "#ff0000", "#777777"])
+@pytest.mark.parametrize("color", ["#000000", "#ffffff", "#0000ff", "#ff0000", "#777777", "#b4ed72", "#7ac143"])
 def test_custom_accent_has_readable_text(env, color):
     _, _, adminmod, _ = env
     adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", color))
     css = adminmod.theme_css()
-    ink = re.search(r"--acc-ink:(#[0-9a-f]{6})", css).group(1)
+    blocks = re.findall(r"--acc:(#[0-9a-f]{6});--acc-hover:(#[0-9a-f]{6});--acc-ink:(#[0-9a-f]{6})", css)
+    assert len(blocks) == 3  # light, dark, system-dark
+    for normal, hover, ink in blocks:
+        for shade in (normal, hover):
+            assert adminmod.contrast(adminmod.hex_rgb(ink), adminmod.hex_rgb(shade)) >= 4.5
     text = re.search(r"--acc-text:(#[0-9a-f]{6})", css).group(1)
-
-    def lum(hex_color):
-        return adminmod.luminance([int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)])
-
-    button_lums = sorted((lum(ink), lum(color)))
-    assert (button_lums[1] + 0.05) / (button_lums[0] + 0.05) >= 4.5
-    assert (lum(text) + 0.05) / (lum("#242424") + 0.05) >= 4.5
+    assert adminmod.contrast(adminmod.hex_rgb(text), [0x24 / 255] * 3) >= 4.5
 
 
 @pytest.mark.parametrize("value", ["</style>", None, 123, ["#123456"]])
@@ -707,10 +705,10 @@ def test_name_prefix_groups_and_project_view(env, named_groups):
     assert {prefix: {sec["id"] for sec in members} for prefix, members in actual.items()} == named_groups
     assert list(actual)[-1] == ""
     page = adm.get("/secrets").text
-    assert "按名称前缀" in page and "整组绑定" in page and "未分组" in page
+    assert "按名称前缀" in page and "组绑定" in page and "未分组" in page
     assert page.count("<b>ops/token</b>") == 2
-    assert "整组绑定" in adm.get("/agent/muse").text
-    assert "整个项目绑定给" in adm.get("/secrets?group=project").text
+    assert "组绑定" in adm.get("/agent/muse").text
+    assert "整个项目绑定" in adm.get("/secrets?group=project").text
     for secret in SECRETS.values():
         assert len(secret.value) < 4 or secret.value not in page
     assert not any(call in FakeSecrets.calls for call in ("get", "get_by_ids"))
@@ -883,7 +881,7 @@ def test_group_revoke_preserves_env_rules_and_allows_disabled_keys(env, named_gr
     key = create(adm, csrf, "muse")
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
     do(adm, csrf, op="disable", agent="muse")
-    assert "整组解绑" in adm.get("/secrets").text
+    assert "组解绑" in adm.get("/secrets").text
     before = json.dumps(adminmod.STORE.data(), sort_keys=True)
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops2")
     assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
@@ -1003,3 +1001,26 @@ def test_accent_readable_on_light_theme(env, color):
     strong = re.search(r"--acc-strong:(#[0-9a-f]{6})", adminmod.theme_css()).group(1)
     lum = adminmod.luminance([int(strong[i:i + 2], 16) / 255 for i in (1, 3, 5)])
     assert 1.05 / (lum + 0.05) >= 4.5
+
+
+@pytest.mark.parametrize("color", ["#b4ed72", "#7ac143", "#0000ff", "#e11d48", "#777777"])
+def test_accent_shades_share_hue_and_differ_in_lightness(env, color):
+    import colorsys
+    _, _, adminmod, _ = env
+    for theme in adminmod.ACCENT_LIGHTNESS:
+        sh = adminmod.accent_shades(color, theme)
+        h0, _, s0 = colorsys.rgb_to_hls(*adminmod.hex_rgb(color))
+        h1, l1, s1 = colorsys.rgb_to_hls(*adminmod.hex_rgb(sh["normal"]))
+        h2, l2, s2 = colorsys.rgb_to_hls(*adminmod.hex_rgb(sh["hover"]))
+        assert abs(l1 - l2) > 0.05
+        if s0 > 0.05:
+            assert abs(h0 - h1) < 0.01 and abs(h0 - h2) < 0.01
+            assert abs(s0 - s1) < 0.03 and abs(s0 - s2) < 0.03
+    # In the dark theme the normal shade stands out from the dark surface.
+    dark = adminmod.accent_shades(color, "dark")["normal"]
+    assert adminmod.contrast(adminmod.hex_rgb(dark), [0x17 / 255] * 3) >= 3
+
+
+def test_primary_button_not_overridden_by_theme(env):
+    _, _, adminmod, _ = env
+    assert "[data-theme=dark] button" not in adminmod.CSS

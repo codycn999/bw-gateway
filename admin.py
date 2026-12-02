@@ -337,9 +337,9 @@ def secret_groups(index: List[dict]) -> Dict[str, List[dict]]:
     return dict(sorted(groups.items(), key=lambda item: (item[0] == "", item[0])))
 
 
-GROUP_HELP = ("可在任意层级整组绑定或解绑；父组包含所有下级子组，子组仅操作自身范围。"
-              "整组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
-              "整组解绑仅移除本组的机密 UUID 绑定；项目绑定、配置规则和 by-uuid 权限仍可能允许读取。")
+GROUP_HELP = ("可在任意层级组绑定或组解绑；父组包含所有下级子组，子组仅操作自身范围。"
+              "组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
+              "组解绑仅移除本组的机密 UUID 绑定；项目绑定、配置规则和 by-uuid 权限仍可能允许读取。")
 
 
 def direct_group_count(a: dict, members: List[dict]) -> int:
@@ -355,7 +355,7 @@ def group_actions(s: dict, prefix: str, members: List[dict], agents: List[dict],
                     [a for a in agents if direct_group_count(a, members)])
         if not eligible:
             continue
-        label = "整组绑定" if bind else "整组解绑"
+        label = "组绑定" if bind else "组解绑"
         op = "grant_group" if bind else "revoke_group"
         if fixed_agent:
             a = eligible[0]
@@ -368,7 +368,7 @@ def group_actions(s: dict, prefix: str, members: List[dict], agents: List[dict],
                 " · 已停用" if a["disabled"] else "") for a in eligible)
             forms += ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value='%s'>"
                       "<input type=hidden name=prefix value='%s'><input type=hidden name=back value='%s'>"
-                      "<select name=agent aria-label='%s的网关 key' required><option value=''>选择网关 key</option>%s</select>"
+                      "<select name=agent aria-label='%s的网关 key' required><option value=''>网关 key</option>%s</select>"
                       "<button class='%s'>%s</button></form>"
                       % (csrf_field(s), op, esc(prefix), esc(back), label, options,
                          "primary" if bind else "danger", label))
@@ -398,9 +398,11 @@ def secret_group_sections(s: dict, groups: Dict[str, List[dict]], agents: List[d
         if subgroups:
             content += "<div class=group-children>%s</div>" % "".join(render(child) for child in subgroups)
         label = prefix + "/" if prefix else "未分组"
+        # The actions sit on the heading row; clicking a control inside
+        # <summary> does not toggle the group.
         return ("<details class='card table-card secret-group' aria-label='%s' open>"
-                "<summary class=group-heading><span class=group-title>%s</span> <span class=mute>%s</span></summary>"
-                "<div class=group-tools>%s</div>%s</details>"
+                "<summary class=group-heading><span class=group-title>%s</span> <span class='mute group-count'>%s</span>"
+                "<span class=group-tools>%s</span></summary>%s</details>"
                 % (esc(label), esc(label), count,
                    group_actions(s, prefix, members, agents, back, fixed_agent=fixed_agent), content))
 
@@ -444,23 +446,101 @@ def luminance(rgb) -> float:
     return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
 
 
+# Theme configuration for the accent (shadcn/ui style: one set of CSS variables
+# per theme). The saved accent supplies only hue and saturation (HSL); each
+# theme sets its own lightness for the two shades:
+#   normal: the accent's own lightness, clamped into this range
+#   hover:  normal lightness plus this step (same H and S, lighter or darker)
+# Both shades get a label color ("ink") readable on each of them.
+#   surface: minimum contrast of the normal shade against the page background,
+#            so a primary button never fades into a dark page
+ACCENT_LIGHTNESS = {
+    "light": {"normal": (0.30, 0.62), "hover": -0.08, "surface": None},
+    "dark": {"normal": (0.50, 0.78), "hover": +0.08, "surface": (3.0, [0x0a / 255] * 3)},
+}
+MIN_CONTRAST = 4.5
+
+
+def hex_rgb(value: str) -> List[float]:
+    return [int(value[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+
+
+def rgb_hex(rgb) -> str:
+    return "#" + "".join("%02x" % round(min(max(c, 0.0), 1.0) * 255) for c in rgb)
+
+
+def contrast(a, b) -> float:
+    la, lb = sorted((luminance(a), luminance(b)))
+    return (lb + 0.05) / (la + 0.05)
+
+
+def accent_shades(accent: str, theme: str) -> Dict[str, str]:
+    """{normal, hover, ink} for one theme, derived from the accent's H and S."""
+    import colorsys
+    conf = ACCENT_LIGHTNESS[theme]
+    h, l, sat = colorsys.rgb_to_hls(*hex_rgb(accent))
+    lo, hi = conf["normal"]
+    step = conf["hover"]
+    base = min(max(l, lo), hi)
+    black, white = [0.0] * 3, [1.0] * 3
+
+    def shades(base_l):
+        hover_l = min(max(base_l + step, 0.0), 1.0)
+        return (colorsys.hls_to_rgb(h, base_l, sat), colorsys.hls_to_rgb(h, hover_l, sat))
+
+    def worst(ink, pair):
+        return min(contrast(ink, c) for c in pair)
+
+    surface = conf["surface"]
+    for _ in range(60):
+        pair = shades(base)
+        ink = black if worst(black, pair) >= worst(white, pair) else white
+        visible = surface is None or contrast(pair[0], surface[1]) >= surface[0]
+        if visible and worst(ink, pair) >= MIN_CONTRAST:
+            break
+        # Lighten on a dark page (helps both checks there); elsewhere move both
+        # shades away from the ink, keeping the hover step.
+        up = surface is not None or ink is black
+        base = min(max(base + (0.02 if up else -0.02), 0.0), 1.0)
+    normal = accent if abs(base - l) < 1e-9 else rgb_hex(pair[0])
+    return {"normal": normal, "hover": rgb_hex(pair[1]), "ink": rgb_hex(ink)}
+
+
 def theme_css() -> str:
-    """Keep arbitrary user colors legible on buttons and dark surfaces."""
+    """Accent CSS variables for each theme; keeps any user color legible."""
+    import colorsys
     accent = accent_color()
-    rgb = [int(accent[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-    lum = luminance(rgb)
-    ink = "#000000" if (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05) else "#ffffff"
+    rgb = hex_rgb(accent)
     # Links/focus outlines need a lighter variant of very dark accents.
     text = rgb[:]
-    while (luminance(text) + 0.05) / (luminance([0x24 / 255] * 3) + 0.05) < 4.5:
+    while contrast(text, [0x24 / 255] * 3) < MIN_CONTRAST:
         text = [c + (1 - c) * 0.08 for c in text]
-    readable = "#" + "".join("%02x" % round(c * 255) for c in text)
     # ...and a darker variant of very light accents for the light theme.
     dark = rgb[:]
-    while (1.05) / (luminance(dark) + 0.05) < 4.5:
+    while contrast(dark, [1.0] * 3) < MIN_CONTRAST:
         dark = [c * 0.92 for c in dark]
-    strong = "#" + "".join("%02x" % round(c * 255) for c in dark)
-    return ":root{--acc:%s;--acc-ink:%s;--acc-text:%s;--acc-strong:%s}" % (accent, ink, readable, strong)
+    h, _, sat = colorsys.rgb_to_hls(*rgb)
+    blocks = {}
+    for theme in ACCENT_LIGHTNESS:
+        sh = accent_shades(accent, theme)
+        blocks[theme] = "--acc:%s;--acc-hover:%s;--acc-ink:%s" % (sh["normal"], sh["hover"], sh["ink"])
+    return (":root{--acc-h:%d;--acc-s:%d%%;--acc-text:%s;--acc-strong:%s;%s}"
+            ":root[data-theme=dark]{%s}"
+            "@media(prefers-color-scheme:dark){:root[data-theme=system]{%s}}"
+            % (round(h * 360), round(sat * 100), rgb_hex(text), rgb_hex(dark), blocks["light"],
+               blocks["dark"], blocks["dark"]))
+
+
+def shade_swatches(accent: str) -> str:
+    """Normal and hover shades of the accent in each theme, on that theme's page color."""
+    out = ""
+    for theme, label, page_bg in (("light", "浅色主题", "#ffffff"), ("dark", "深色主题", "#0a0a0a")):
+        sh = accent_shades(accent, theme)
+        cells = "".join("<span class=swatch style='background:%s;color:%s'>%s<code>%s</code></span>"
+                        % (sh[k], sh["ink"], name, sh[k].upper()) for k, name in (("normal", "常态"), ("hover", "悬浮")))
+        out += "<div class=swatch-row style='background:%s'><span class=swatch-label style='color:%s'>%s</span>%s</div>" % (
+            page_bg, "#737373" if theme == "light" else "#a3a3a3", label, cells)
+    return "<div class=swatches aria-label='强调色在各主题下的两档'>%s</div>" % out
 
 
 THEMES = {"system": ("跟随系统", "随操作系统切换浅色或深色"),
@@ -475,9 +555,9 @@ def theme_mode() -> str:
 
 
 CSS = """
-:root{--radius:10px;--background:oklch(1 0 0);--foreground:oklch(.145 0 0);--card:oklch(1 0 0);--muted:oklch(.97 0 0);--muted-foreground:oklch(.556 0 0);--accent:oklch(.97 0 0);--border:oklch(.922 0 0);--input:oklch(.922 0 0);--ring:oklch(.708 0 0);--destructive:oklch(.577 .245 27.325);--warning:oklch(.555 .163 48.998);--sidebar:oklch(.985 0 0);--sidebar-accent:oklch(.97 0 0);--sidebar-border:oklch(.922 0 0);--field:transparent;--row-hover:oklch(.97 0 0 / 60%);--shadow-xs:0 1px 2px 0 rgb(0 0 0 / .05);--shadow-sm:0 1px 3px 0 rgb(0 0 0 / .1),0 1px 2px -1px rgb(0 0 0 / .1);--brand:var(--acc-strong);color-scheme:light}
-:root[data-theme=dark]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}
-@media(prefers-color-scheme:dark){:root[data-theme=system]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}}
+:root{--radius:10px;--background:oklch(1 0 0);--foreground:oklch(.145 0 0);--card:oklch(1 0 0);--muted:oklch(.97 0 0);--muted-foreground:oklch(.556 0 0);--accent:oklch(.97 0 0);--border:oklch(.922 0 0);--input:oklch(.922 0 0);--ring:oklch(.708 0 0);--destructive:oklch(.577 .245 27.325);--warning:oklch(.555 .163 48.998);--sidebar:oklch(.985 0 0);--sidebar-accent:oklch(.97 0 0);--sidebar-border:oklch(.922 0 0);--field:transparent;--button-bg:var(--background);--row-hover:oklch(.97 0 0 / 60%);--shadow-xs:0 1px 2px 0 rgb(0 0 0 / .05);--shadow-sm:0 1px 3px 0 rgb(0 0 0 / .1),0 1px 2px -1px rgb(0 0 0 / .1);--brand:var(--acc-strong);color-scheme:light}
+:root[data-theme=dark]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--button-bg:var(--field);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}
+@media(prefers-color-scheme:dark){:root[data-theme=system]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--button-bg:var(--field);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}}
 *,::before,::after{box-sizing:border-box;border-color:var(--border)}html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--sidebar);color:var(--foreground);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
 ::selection{background:var(--acc);color:var(--acc-ink)}a{color:inherit;text-decoration:none}main a:not(.button):not(.tag):not(.key-name){color:var(--brand);text-underline-offset:4px}main a:not(.button):not(.tag):not(.key-name):hover{text-decoration:underline}
@@ -499,7 +579,7 @@ h1{font-size:24px;line-height:1.3;font-weight:600;letter-spacing:-.025em;margin:
 h2{font-size:16px;line-height:1.4;font-weight:600;letter-spacing:-.01em;margin:28px 0 10px;overflow-wrap:anywhere}h3{font-size:14px;font-weight:600;margin:0 0 4px}p{margin:8px 0 12px}
 main>h1+p.mute,.page-head p{margin:0 0 20px;font-size:14px}h2 .mono{display:block;margin-top:4px;font-weight:400}
 /* Card */
-.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin:12px 0 16px;box-shadow:var(--shadow-xs);overflow-x:auto}.card>p:last-child{margin-bottom:0}.card>h2:first-child{margin-top:0}.card>h2+.helper{margin-top:-4px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin:12px 0 16px;box-shadow:var(--shadow-xs)}.card>p:last-child{margin-bottom:0}.card>h2:first-child{margin-top:0}.card>h2+.helper{margin-top:-4px}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-bottom:16px}.card-head h2{margin:0}.card-head .mute{font-size:13px}
 .table-card{padding:0;overflow-x:auto}.table-card>.card-head{padding:16px 16px 0;margin-bottom:12px}.table-scroll{overflow-x:auto}
 /* Table */
@@ -517,10 +597,9 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,mono
 input,select,button,.button{font:inherit;font-size:14px;color:var(--foreground);border-radius:8px;min-height:36px;max-width:100%;transition:color .15s,background .15s,border-color .15s,box-shadow .15s}
 input,select{background:var(--field);border:1px solid var(--input);padding:4px 12px;box-shadow:var(--shadow-xs)}input[type=text],input[type=password]{min-width:180px}input::placeholder{color:var(--muted-foreground)}input[readonly]{background:var(--muted)}
 select{appearance:none;min-width:160px;text-overflow:ellipsis;padding-right:32px;background-image:linear-gradient(45deg,transparent 50%,var(--muted-foreground) 50%),linear-gradient(135deg,var(--muted-foreground) 50%,transparent 50%);background-position:calc(100% - 16px) 52%,calc(100% - 12px) 52%;background-size:4px 4px;background-repeat:no-repeat;cursor:pointer}select option,select optgroup{background:var(--card);color:var(--foreground)}
-button,.button{cursor:pointer;display:inline-flex;justify-content:center;align-items:center;gap:8px;padding:0 16px;height:36px;font-weight:500;white-space:nowrap;background:var(--background);border:1px solid var(--input);box-shadow:var(--shadow-xs)}
-:root[data-theme=dark] button,:root[data-theme=dark] .button{background:var(--field)}
+button,.button{cursor:pointer;display:inline-flex;justify-content:center;align-items:center;gap:8px;padding:0 16px;height:36px;font-weight:500;white-space:nowrap;background:var(--button-bg);border:1px solid var(--input);box-shadow:var(--shadow-xs)}
 button:hover,.button:hover{background:var(--accent);text-decoration:none}
-button.primary,.button.primary{background:var(--acc);border-color:transparent;color:var(--acc-ink)}button.primary:hover,.button.primary:hover{background:color-mix(in oklab,var(--acc) 90%,var(--background))}
+button.primary,.button.primary{background:var(--acc);border-color:transparent;color:var(--acc-ink)}button.primary:hover,.button.primary:hover{background:var(--acc-hover)}
 button.danger{color:var(--destructive);border-color:color-mix(in oklab,var(--destructive) 30%,var(--input))}button.danger:hover{background:color-mix(in oklab,var(--destructive) 10%,transparent)}
 button.ghost{background:transparent!important;border-color:transparent;box-shadow:none}button.ghost:hover{background:var(--accent)!important}
 .btn-sm,form.inline button,.topbar button{height:32px;min-height:32px;padding:0 12px;font-size:13px;gap:6px}
@@ -538,13 +617,21 @@ label.field{display:grid;gap:8px;flex:1;font-size:14px;font-weight:500;color:var
 .view-switch{display:inline-flex;gap:0;padding:3px;margin-bottom:20px;border-radius:10px;background:var(--muted);max-width:100%}.view-switch .button{height:30px;min-height:30px;padding:0 12px;border:1px solid transparent;background:transparent!important;box-shadow:none;color:var(--muted-foreground);border-radius:7px}.view-switch .button:hover{color:var(--foreground)}.view-switch .button[aria-current=page]{background:var(--background)!important;color:var(--foreground);box-shadow:var(--shadow-sm);border-color:var(--border)}
 /* Collapsible groups */
 .secret-group{padding:0;overflow:hidden}.group-heading{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;overflow-wrap:anywhere}.group-heading::-webkit-details-marker{display:none}.group-heading::before{content:"";width:6px;height:6px;border-right:1.5px solid var(--muted-foreground);border-bottom:1.5px solid var(--muted-foreground);transform:rotate(-45deg);transition:transform .15s;margin:0 4px 0 2px;flex-shrink:0}.secret-group[open]>.group-heading::before{transform:rotate(45deg)}.group-heading:hover{background:var(--row-hover)}
-.group-title{font:600 14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.group-heading .mute{font-size:12px}.group-tools{padding:0 16px 12px;display:flex;flex-wrap:wrap;gap:4px 0}.group-children{margin:4px 12px 12px 16px;padding-left:12px;border-left:1px solid var(--border)}.group-children>.secret-group{margin:8px 0;box-shadow:none}.group-members{overflow-x:auto}.group-members table{border-top:1px solid var(--border)}.secret-group>.card-head{padding:16px 16px 0;margin-bottom:8px}.secret-group select{min-width:190px}
+.group-title{font:600 14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.group-heading .mute{font-size:12px}.group-heading .group-tools{padding:0;margin-left:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px 0;cursor:default}.group-heading .group-tools form.inline{margin:0 0 0 6px}.group-tools{padding:0 16px 12px;display:flex;flex-wrap:wrap;gap:4px 0}.group-children{margin:4px 12px 12px 16px;padding-left:12px;border-left:1px solid var(--border)}.group-children>.secret-group{margin:8px 0;box-shadow:none}.group-members{overflow-x:auto}.group-members table{border-top:1px solid var(--border)}.secret-group>.card-head{padding:16px 16px 0;margin-bottom:8px}.secret-group select{min-width:190px}
 /* Settings */
 .settings-section{max-width:880px}.settings-section>h2{margin-top:0}.appearance{display:flex;gap:24px;align-items:center;flex-wrap:wrap}.appearance-controls{flex:1;min-width:220px}.color-input{width:56px;height:36px;padding:3px;cursor:pointer;min-width:0}.color-form{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.color-form label{font-size:14px;color:var(--muted-foreground)}
 .theme-sample{width:220px;border:1px solid var(--border);border-radius:var(--radius);background:var(--sidebar);padding:8px;flex-shrink:0;display:flex;gap:8px}.sample-nav{width:44px;display:grid;gap:5px;align-content:start;padding-top:4px}.sample-nav i{display:block;height:6px;border-radius:3px;background:var(--border)}.sample-nav i:first-child{background:var(--acc)}.sample-main{flex:1;background:var(--background);border:1px solid var(--border);border-radius:8px;padding:12px}.sample-main b{font-size:12px;display:block;margin-bottom:10px}.sample-main span{display:inline-block;padding:4px 10px;font-size:11px;font-weight:500;background:var(--acc);color:var(--acc-ink);border-radius:6px}
+.swatches{display:grid;gap:8px;margin-top:20px;max-width:520px}.swatch-row{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;flex-wrap:wrap}.swatch-label{font-size:12px;width:64px}.swatch{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;border-radius:8px;font-size:13px;font-weight:500}.swatch code{background:transparent;color:inherit;padding:0;font-size:12px;opacity:.8}
 .color-details{border-top:1px solid var(--border);padding-top:16px;margin-top:20px}.color-details summary{cursor:pointer;color:var(--muted-foreground);font-size:14px}.color-details form{margin-top:12px}.reset{margin-top:16px}
 .theme-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;max-width:520px}.theme-options button{height:auto;flex-direction:column;align-items:flex-start;gap:2px;padding:12px 14px;text-align:left;width:100%}.theme-options button small{font-weight:400;color:var(--muted-foreground);font-size:12px}.theme-options button[aria-pressed=true]{border-color:var(--brand);box-shadow:0 0 0 1px var(--brand)}.theme-options form{margin:0}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.agent-card{padding:0}.card-section{padding:16px 24px;border-bottom:1px solid var(--border)}.card-section:last-child{border-bottom:0}.card-section h3{margin-bottom:10px}.card-section>.helper:last-child{margin-bottom:0}.card-section .row>input[type=text]{flex:1 1 240px}
+/* Tooltip hint (circled i) */
+.hint{position:relative;display:inline-flex;align-items:center;vertical-align:-2px;margin-left:6px;color:var(--muted-foreground);cursor:help;border-radius:999px;font-weight:400;letter-spacing:0}.hint:hover,.hint.open{color:var(--foreground)}.hint:focus-visible{box-shadow:0 0 0 3px color-mix(in oklab,var(--ring) 50%,transparent)}.hint>.icon{width:15px;height:15px}
+.hint-tip{display:none;position:absolute;top:calc(100% + 8px);left:-10px;z-index:40;width:max-content;max-width:min(340px,calc(100vw - 48px));padding:8px 12px;border-radius:8px;background:var(--foreground);color:var(--background);font-size:12.5px;line-height:1.55;font-weight:400;text-align:left;white-space:normal;box-shadow:var(--shadow-sm);cursor:auto}.hint-tip code{background:color-mix(in oklab,var(--background) 18%,transparent);color:inherit}
+.hint:hover>.hint-tip,.hint:focus>.hint-tip,.hint.open>.hint-tip{display:block}.view-switch+.hint{vertical-align:12px;margin-left:10px}
+.row-actions{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap}.row-actions>form.inline{margin:0}
+.row-menu>summary{list-style:none}.row-menu>summary::-webkit-details-marker{display:none}.menu-trigger{display:inline-grid;place-items:center;width:32px;height:32px;border-radius:8px;cursor:pointer;color:var(--muted-foreground);font-size:18px;line-height:1;border:1px solid transparent}.menu-trigger:hover,.row-menu[open]>.menu-trigger{background:var(--accent);color:var(--foreground)}
+.menu-panel{margin-top:6px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card);box-shadow:var(--shadow-sm);min-width:260px}.menu-title{font-size:12px;font-weight:500;color:var(--muted-foreground);margin-bottom:8px}.menu-panel form.inline{margin:0}.menu-panel p{font-size:12px;margin:8px 0 0}
 .empty{padding:40px 20px;text-align:center;color:var(--muted-foreground)}
 /* Login */
 .login-shell{min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--muted)}.login-main{max-width:400px;width:100%;padding:0}.login-main .brand{justify-content:center;padding:0 0 24px;background:transparent}.login-main .card{padding:28px;margin:0;box-shadow:var(--shadow-sm)}.login-main h1{font-size:20px;justify-content:center}.login-main .card>.helper{text-align:center;margin:4px 0 0}.login-main form{display:grid;gap:16px;margin-top:24px}.login-main input{width:100%;min-width:0}.login-main button{width:100%}.login-foot{text-align:center;font-size:12px;color:var(--muted-foreground);margin-top:20px}
@@ -553,9 +640,9 @@ label.field{display:grid;gap:8px;flex:1;font-size:14px;font-weight:500;color:var
 .key-tools{max-width:100%;gap:6px}.key-tools .key-value{flex:1 1 260px;min-width:0;width:100%;height:32px;min-height:32px;font-size:13px}.key-tools .key-value[hidden]{display:none}.copy-status{font-size:12px;overflow-wrap:anywhere}
 @media(max-width:1100px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:860px){body{background:var(--background)}.card-section{padding:14px 16px}.sidebar{position:sticky;inset:auto;top:0;width:auto;flex-direction:row;align-items:center;gap:4px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--sidebar)}.brand{padding:4px}.brand small,.brand-text,.nav-caption,.sidebar-foot{display:none}.sidebar-group{padding:0;min-width:0;flex:1}.sidebar nav{display:flex;gap:2px;overflow-x:auto}.nav-link{white-space:nowrap;padding:0 10px}
-.workspace{margin:0;border:0;border-radius:0;box-shadow:none;min-height:0}.topbar{padding:0 16px}main{padding:20px 16px 32px}h1{font-size:22px}.stats{gap:10px}.stat{padding:16px}.stat strong{font-size:24px}.stat .tag{position:static;margin-top:8px}.card{padding:16px}.table-card,.secret-group{padding:0}
+.workspace{margin:0;border:0;border-radius:0;box-shadow:none;min-height:0}.topbar{padding:0 16px}main{padding:20px 16px 32px}h1{font-size:22px}.stats{gap:10px}.stat{padding:16px}.stat strong{font-size:24px}.stat .tag{position:static;margin-top:8px}.card{padding:16px}.table-card,.secret-group,.agent-card{padding:0}
 input[type=text],input[type=password]{min-width:0}.row>input,.row>select,.row>label.field{width:100%;flex-basis:100%}.row>button{width:100%}.table-card table{min-width:600px}.theme-sample{width:100%;max-width:280px}.theme-options{grid-template-columns:1fr}
-.group-tools .inline{display:flex;width:100%}.group-tools select{flex:1;min-width:0}.group-heading .mute{flex-basis:100%;margin-left:16px}.group-children{margin:4px 6px 8px 8px;padding-left:6px}.toolbar input[type=search]{width:100%}.view-switch{display:flex}.view-switch .button{flex:1}}
+.group-tools .inline{display:flex;width:100%}.group-tools select{flex:1;min-width:0}.group-heading .group-count{flex:1 1 auto}.group-heading .group-tools{margin-left:16px;flex-basis:100%;justify-content:flex-start}.group-heading .group-tools form.inline{margin:4px 6px 0 0}.group-heading .group-tools form.inline:not(:has(select)){width:auto}.group-children{margin:4px 6px 8px 8px;padding-left:6px}.toolbar input[type=search]{width:100%}.view-switch{display:flex}.view-switch .button{flex:1}}
 @media(max-width:480px){.stats{grid-template-columns:1fr 1fr}.stat small{display:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 """
@@ -625,6 +712,14 @@ def csrf_field(s: dict) -> str:
     return "<input type=hidden name=csrf value='%s'>" % esc(s["csrf"])
 
 
+def info_hint(text: str) -> str:
+    """Circled-i icon; the explanation shows on hover, keyboard focus or tap.
+
+    `text` is trusted markup written in this file, never user input."""
+    return ("<span class=hint tabindex=0 role=button aria-label='说明'>%s"
+            "<span class=hint-tip role=tooltip>%s</span></span>" % (icon("info"), text))
+
+
 def table_filter(table_id: str, placeholder: str) -> str:
     """Client-side row filter (admin.js), like the shadcn/ui tasks toolbar."""
     return ("<div class=toolbar><input type=search data-filter='%s' placeholder='%s' aria-label='%s' "
@@ -657,7 +752,7 @@ def agent_select(name: str, exclude: str = "") -> str:
     opts = "".join("<option value='%s'>%s</option>" % (esc(a["name"]), esc(a["name"]))
                    for a in all_agents()
                    if a["name"] != exclude and not a["disabled"] and not reads_everything(a))
-    return "<select name='%s' aria-label='选择网关 key' required><option value=''>选择网关 key</option>%s</select>" % (esc(name), opts)
+    return "<select name='%s' aria-label='网关 key' required><option value=''>网关 key</option>%s</select>" % (esc(name), opts)
 
 
 def status_tags(a: dict) -> str:
@@ -776,14 +871,16 @@ def overview(request: Request):
             "%s%s%s<div class='card table-card'><div class=card-head><div><h2>全部网关 key</h2>"
             "<span class=mute>点击名称管理授权</span></div>%s</div><table id=keys-table><tr><th>网关 key</th><th>状态 / 来源</th><th>面板绑定</th>"
             "<th>规则 / 凭证</th></tr>%s</table></div>"
-            "<div class=card><h2>新建网关 key</h2><p class=helper>为新的使用方分配独立凭证，按需开放访问权限。</p>"
+            "<div class=card><h2>新建网关 key%s</h2>"
             "<form method=post action='/do' class='row create-form'>%s"
             "<input type=hidden name=op value=create>"
             "<label class=field>Key 名称<input type=text name=name placeholder='例如 muse 或 production-ci' required pattern='[a-z0-9][a-z0-9_\\-]{0,39}' maxlength=40></label>"
             "<label class=field>备注（可选）<input type=text name=note placeholder='用途或负责人' maxlength=200></label>"
             "<button class=primary>%s生成 key</button></form>"
-            "<p class=helper>新 key 默认没有读取权限，生成后需绑定 UUID。凭证会保存，可随时在面板复制。</p></div>"
+            "</div>"
             % (stats, warn, orphan, table_filter("keys-table", "筛选网关 key…") if agents else "", rows,
+               info_hint("为新的使用方分配独立凭证，按需开放访问权限。新 key 默认没有读取权限，生成后需绑定 UUID。"
+                         "凭证会保存，可随时在面板复制。"),
                csrf_field(s), icon("plus")))
     return HTMLResponse(page("网关 key 与授权", body, s))
 
@@ -800,16 +897,21 @@ def agent_page(name: str, request: Request):
 
     grows = ""
     for target, g in sorted(a["grants"].items(), key=lambda kv: (kv[1].get("kind", ""), kv[1].get("label", ""))):
-        moved = (" <span class=mute>· 从 %s 调换</span>" % esc(g["moved_from"])) if g.get("moved_from") else ""
+        moved = (" <span class=mute>· 从 %s 转移</span>" % esc(g["moved_from"])) if g.get("moved_from") else ""
         stale = ""
         if index is not None and describe(target, index, pnames) is None:
             stale = " <span class='tag bad'>机器账户已看不到</span>"
-        move_form = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=move>"
+        # Rarely used, so it lives in the row's "⋯" menu (shadcn tasks style).
+        move_form = ("<details class=row-menu><summary class=menu-trigger aria-label='更多操作' title='更多操作'>"
+                     "<span aria-hidden=true>⋯</span></summary><div class=menu-panel>"
+                     "<div class=menu-title>转移给其他网关 key</div>"
+                     "<form class=inline method=post action='/do'>%s<input type=hidden name=op value=move>"
                      "<input type=hidden name=agent value='%s'><input type=hidden name=target value='%s'>"
-                     "<input type=hidden name=back value='%s'>%s<button>调换</button></form>"
+                     "<input type=hidden name=back value='%s'>%s<button>转移</button></form>"
+                     "<p class=mute>原 key 立即失去这项授权，目标 key 立即获得。</p></div></details>"
                      % (csrf_field(s), esc(name), esc(target), esc(back), agent_select("to", exclude=name)))
         grows += ("<tr><td>%s</td><td><b>%s</b>%s%s<div class='mono mute'>%s</div><div class=mute>%s</div></td>"
-                  "<td class=mute>%s</td><td>%s%s</td></tr>"
+                  "<td class=mute>%s</td><td><div class=row-actions>%s%s</div></td></tr>"
                   % ("项目" if g.get("kind") == "project" else "机密", esc(g.get("label", "")), stale, moved,
                      esc(target), esc(g.get("note", "")), esc(fmt_time(g.get("created", ""))),
                      btn(s, "revoke", "解绑", {"agent": name, "target": target}, "danger", back), move_form))
@@ -853,16 +955,17 @@ def agent_page(name: str, request: Request):
     credential = ""
     rename_form = ""
     if a["source"] == "panel":
-        credential = ("<div class=card-section><h3>凭证</h3>%s</div>"
-                      % (key_controls(s, name, detail=True) if a["copyable"] else
-                         "<p class=helper>旧 key 仅保存了哈希，无法恢复原值。点击「更换 key」后即可随时复制，已有授权会保留。</p>"))
-        rename_form = ("<div class=card-section><h3>名称</h3><form method=post action='/do' class=row>%s<input type=hidden name=op value=rename>"
+        credential = ("<div class=card-section><h3>凭证%s</h3>%s</div>"
+                      % ("" if a["copyable"] else
+                         info_hint("旧 key 仅保存了哈希，无法恢复原值。点击「更换 key」后即可随时复制，已有授权会保留。"),
+                         key_controls(s, name, detail=True) if a["copyable"] else
+                         "<p class=mute>旧 key，无法复制</p>"))
+        rename_form = ("<div class=card-section><h3>名称%s</h3><form method=post action='/do' class=row>%s<input type=hidden name=op value=rename>"
                        "<input type=hidden name=agent value='%s'><input type=hidden name=back value='%s'>"
                        "<label class=field><span class=sr-only>Key 名称</span><input type=text name=new_name value='%s' required "
-                       "pattern='[a-z0-9][a-z0-9_\\-]{0,39}' maxlength=40></label><button>修改名称</button></form>"
-                       "<p class=helper>修改名称立即生效，密钥值和已有授权保持不变。"
-                       "名称可使用小写字母、数字、_ 和 -，以字母或数字开头，最长 40 个字符。</p></div>"
-                       % (csrf_field(s), esc(name), esc(back), esc(name)))
+                       "pattern='[a-z0-9][a-z0-9_\\-]{0,39}' maxlength=40></label><button>修改名称</button></form></div>"
+                       % (info_hint("修改名称立即生效，密钥值和已有授权保持不变。"
+                                    "名称可使用小写字母、数字、_ 和 -，以字母或数字开头，最长 40 个字符。"), csrf_field(s), esc(name), esc(back), esc(name)))
     if a["source"] == "env":
         env_info = ("<p class=mute>这把 key 写在 <code>/etc/bw-gateway/env</code>，规则：<code>%s</code>。"
                     "面板绑定会叠加在规则之上；修改名称、更换或删除 key 需要在 VM 上改配置文件。</p>"
@@ -874,13 +977,14 @@ def agent_page(name: str, request: Request):
             "<div class='card agent-card'>%s%s%s<div class=card-section><h3>状态与生命周期</h3><div class=row>%s</div></div></div>"
             "<h2>已绑定（%d）</h2><div class='card table-card'><table><tr><th>类型</th><th>名字 / UUID</th><th>绑定时间</th>"
             "<th>操作</th></tr>%s</table></div>"
-            "<h2>绑定新的 UUID</h2><div class=card>%s<p class=mute>绑定项目时，这把 key 能读项目里现在和以后的所有机密。"
-            "改动立即生效，持有这把 key 的一方可用 <code>GET /v1/secrets</code> 查看它能读什么。</p></div>"
-            % (esc(name), status_tags(a), env_info, credential, rename_form, note_form, actions, len(a["grants"]), grows, picker))
+            "<h2>绑定新的 UUID%s</h2><div class=card>%s</div>"
+            % (esc(name), status_tags(a), env_info, credential, rename_form, note_form, actions, len(a["grants"]), grows,
+               info_hint("绑定项目时，这把 key 能读项目里现在和以后的所有机密。"
+                         "改动立即生效，持有这把 key 的一方可用 <code>GET /v1/secrets</code> 查看它能读什么。"), picker))
     if index is not None and not reads_everything(a):
         sections = secret_group_sections(s, secret_groups(index), [a], back, fixed_agent=True)
-        body += ("<h2>按名称分组授权</h2><p class=helper>%s</p>%s"
-                 % (GROUP_HELP, sections or "<div class='card empty'>暂无可见机密</div>"))
+        body += ("<h2>按名称分组授权%s</h2>%s"
+                 % (info_hint(GROUP_HELP), sections or "<div class='card empty'>暂无可见机密</div>"))
     return HTMLResponse(page(name, body, s))
 
 
@@ -928,13 +1032,13 @@ def by_secret(request: Request):
         groups = secret_groups(index)
     body = ("<h1>按机密查看</h1><p class=mute>查看每个机密的访问范围。强调色标记面板绑定，灰色标记配置文件规则。</p>"
             "<nav class=view-switch aria-label='机密分组方式'><a class='button %s' href='/secrets'%s>按名称前缀</a>"
-            "<a class='button %s' href='/secrets?group=project'%s>按 Bitwarden 项目</a></nav>"
+            "<a class='button %s' href='/secrets?group=project'%s>按 Bitwarden 项目</a></nav>%s"
             % ("" if by_project else "primary", "" if by_project else ' aria-current="page"',
-               "primary" if by_project else "", ' aria-current="page"' if by_project else ""))
-    if not by_project:
-        body += ("<p class=helper>按机密名称中的 <code>/</code> 逐层分组，精确区分大小写；无前缀的归入“未分组”。"
-                 "例如 <code>A/B/S</code> 可选择 <code>A/</code> 大组或 <code>A/B/</code> 子组绑定。点击组名展开或收起。"
-                 "下拉框中的已绑定数量仅统计机密 UUID 绑定。</p><p class=helper>%s</p>" % GROUP_HELP)
+               "primary" if by_project else "", ' aria-current="page"' if by_project else "",
+               "" if by_project else info_hint(
+                   "按机密名称中的 <code>/</code> 逐层分组，精确区分大小写；无前缀的归入“未分组”。"
+                   "例如 <code>A/B/S</code> 可选择 <code>A/</code> 大组或 <code>A/B/</code> 子组绑定。点击组名展开或收起。"
+                   "下拉框中的已绑定数量仅统计机密 UUID 绑定。<br><br>" + GROUP_HELP)))
     if broad:
         body += ("<div class=flash>%s<div>不在下表中：%s。它们是 by-uuid 或全部机密的 key，能读所有机密，不按 UUID 绑定。"
                  "</div></div>" % (icon("info"), esc("、".join(broad))))
@@ -946,7 +1050,7 @@ def by_secret(request: Request):
         for sec in sorted(members, key=lambda x: (x["key"], x["id"])):
             grant_form = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
                           "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
-                          "%s<button>绑定给</button></form>"
+                          "%s<button>绑定</button></form>"
                           % (csrf_field(s), esc(sec["id"]), esc(back), agent_select("agent")))
             projects = "、".join(pnames.get(p, p) for p in sec["project_ids"]) or "无项目"
             rows += ("<tr><td><b>%s</b><div class='mono mute'>%s</div><div class=mute>项目：%s</div></td>"
@@ -965,7 +1069,7 @@ def by_secret(request: Request):
         if group:
             actions = ("<form class=inline method=post action='/do'>%s<input type=hidden name=op value=grant>"
                        "<input type=hidden name=target value='%s'><input type=hidden name=back value='%s'>"
-                       "%s<button>整个项目绑定给</button></form>" % (csrf_field(s), esc(group), esc(back), agent_select("agent")))
+                       "%s<button>整个项目绑定</button></form>" % (csrf_field(s), esc(group), esc(back), agent_select("agent")))
         body += ("<section class='card table-card secret-group' aria-label='%s'><div class=card-head><h2>%s</h2>"
                  "<span class=mute>%d 个机密</span></div><div class=group-tools>%s</div>"
                  "%s</section>"
@@ -985,11 +1089,9 @@ def settings_page(request: Request):
         % (csrf_field(s), value, "true" if value == mode else "false", label, hint)
         for value, (label, hint) in THEMES.items())
     body = ("<h1>设置</h1><p class=mute>调整控制台外观与登录方式。</p>"
-            "<div class='card settings-section'><h2>主题</h2>"
-            "<p class=helper>界面采用 shadcn/ui 风格，支持浅色与深色。保存后应用到整个面板，所有管理员共享。</p>"
+            "<div class='card settings-section'><h2>主题%s</h2>"
             "<div class=theme-options role=group aria-label='主题'>%s</div></div>"
-            "<div class='card settings-section'><h2>强调色</h2>"
-            "<p class=helper>强调色用于主要操作、当前导航和绑定标记。保存后应用到整个面板，所有管理员共享。</p>"
+            "<div class='card settings-section'><h2>强调色%s</h2>"
             "<div class=appearance><div class=appearance-controls>"
             "<form method=post action='/do' class=color-form>%s<input type=hidden name=op value=setting>"
             "<input type=hidden name=key value=accent_color><input type=hidden name=back value='/settings'>"
@@ -998,17 +1100,21 @@ def settings_page(request: Request):
             "<div class=theme-sample role=img aria-label='当前主题预览：自定义强调色'>"
             "<div class=sample-nav><i></i><i></i><i></i><i></i></div>"
             "<div class=sample-main><b>你的工作空间</b><span>主要操作</span></div></div></div>"
-            "<details class=color-details><summary>输入 HEX 色值</summary>"
+            "%s<details class=color-details><summary>输入 HEX 色值</summary>"
             "<form method=post action='/do' class=color-form>%s<input type=hidden name=op value=setting>"
             "<input type=hidden name=key value=accent_color><input type=hidden name=back value='/settings'>"
             "<label for=accent-hex>HEX 色值</label><input id=accent-hex type=text name=value value='%s' "
             "pattern='#[0-9a-fA-F]{6}' maxlength=7 required placeholder='#b4ed72' spellcheck=false autocomplete=off>"
             "<button class=primary>保存 HEX 色值</button></form></details><div class=reset>%s</div></div>"
-            % (themes, csrf_field(s), accent, accent.upper(), csrf_field(s), accent,
+            % (info_hint("界面采用 shadcn/ui 风格，支持浅色与深色。保存后应用到整个面板，所有管理员共享。"), themes,
+               info_hint("强调色用于主要操作、当前导航和绑定标记。保存后应用到整个面板，所有管理员共享。"
+                         "<br><br>强调色只取色相和饱和度（HSL 的 H、S），每个主题按自己的配置决定亮度 L："
+                         "常态一档、悬浮一档，按钮文字自动选黑或白，保证两档都清晰可读。"),
+               csrf_field(s), accent, accent.upper(), shade_swatches(accent), csrf_field(s), accent,
                btn(s, "setting", "恢复默认强调色", {"key": "accent_color", "value": DEFAULT_ACCENT}, "", "/settings")))
     if not ACCESS_ON:
-        body += ("<div class='card settings-section'><h2>登录与安全</h2><p>Cloudflare Access（Google 登录）未配置。</p>"
-                 "<p class=helper>面板只能通过 SSH 打开，始终需要管理员密码。</p></div>")
+        body += ("<div class='card settings-section'><h2>登录与安全%s</h2><p>Cloudflare Access（Google 登录）未配置。</p></div>"
+                 % info_hint("面板只能通过 SSH 打开，始终需要管理员密码。"))
         return HTMLResponse(page("设置", body, s))
     on = skip_password()
     state = ("<b class=warn>关闭</b>：Google 登录后直接进入面板" if on
@@ -1019,19 +1125,20 @@ def settings_page(request: Request):
     warn = ""
     if on and not PASSWORD_HASH:
         warn = "<p class=err>还没有设置管理员密码，开启前先在 VM 上设置，否则将无法通过网页登录。</p>"
-    body += ("<div class='card settings-section'><h2>Google 登录后的管理员密码</h2><p>当前：%s</p>%s"
-            "<div class=row>%s</div><p class=helper>关闭后，面板只靠 Google 账号和 Cloudflare Access 策略把关，"
-            "请确保 Google 账号开启了两步验证。通过 SSH 打开面板时始终需要密码。改动立即生效。</p></div>"
+    body += ("<div class='card settings-section'><h2>Google 登录后的管理员密码%s</h2><p>当前：%s</p>%s"
+            "<div class=row>%s</div></div>"
             "<div class='card settings-section'><h2>退出登录</h2><p>右上角的“退出登录”会同时退出面板和 Cloudflare Access 的 Google 登录"
             "（跳转到 <code>/cdn-cgi/access/logout</code>）。也可以直接打开 "
             "<a href='/cdn-cgi/access/logout'>/cdn-cgi/access/logout</a>，只退出 Cloudflare 登录。</p></div>"
-            % (state, warn, toggle))
+            % (info_hint("关闭后，面板只靠 Google 账号和 Cloudflare Access 策略把关，"
+                         "请确保 Google 账号开启了两步验证。通过 SSH 打开面板时始终需要密码。改动立即生效。"),
+               state, warn, toggle))
     return HTMLResponse(page("设置", body, s))
 
 
 ACTION_NAMES = {"grant_group": "分组绑定", "revoke_group": "分组解绑",
                 "setting": "设置","create": "新建", "rotate": "更换 key", "disable": "停用", "enable": "启用", "delete": "删除",
-                "grant": "绑定", "revoke": "解绑", "move": "调换", "note": "备注", "rename": "修改名称"}
+                "grant": "绑定", "revoke": "解绑", "move": "转移", "note": "备注", "rename": "修改名称"}
 
 
 @app.get("/log", response_class=HTMLResponse)
@@ -1198,7 +1305,7 @@ async def do(request: Request):
             target = G.check_uuid(f.get("target"))
             dst = G.check_name(f.get("to"))
             STORE.update(lambda d: G.move(d, name, dst, target, env))
-            msg = "已把 %s 从 %s 调换给 %s" % (target, name, dst)
+            msg = "已把 %s 从 %s 转移给 %s" % (target, name, dst)
         else:
             raise G.GrantError("未知操作")
         s["flash"].append(("i", msg))
