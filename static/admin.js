@@ -104,3 +104,38 @@ document.addEventListener("input", (event) => {
   const status = input.parentElement.querySelector(".filter-empty");
   if (status) status.textContent = query ? `${shown} / ${total}` : "";
 });
+
+// Info hints: tap to toggle on touch screens; Escape or a tap elsewhere closes.
+document.addEventListener("click", (event) => {
+  const hint = event.target.closest(".hint");
+  for (const open of document.querySelectorAll(".hint.open")) {
+    if (open !== hint) open.classList.remove("open");
+  }
+  if (hint && !event.target.closest(".hint-tip")) hint.classList.toggle("open");
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    for (const open of document.querySelectorAll(".hint.open")) open.classList.remove("open");
+    if (document.activeElement && document.activeElement.matches(".hint")) document.activeElement.blur();
+  }
+});
+
+// Keep an open hint's bubble inside the viewport (narrow screens).
+function placeHint(hint) {
+  const tip = hint.querySelector(".hint-tip");
+  if (!tip) return;
+  tip.style.left = "";
+  const rect = tip.getBoundingClientRect();
+  if (!rect.width) return;
+  const margin = 12;
+  let shift = 0;
+  if (rect.right > window.innerWidth - margin) shift = window.innerWidth - margin - rect.right;
+  if (rect.left + shift < margin) shift = margin - rect.left;
+  if (shift) tip.style.left = `${parseFloat(getComputedStyle(tip).left) + shift}px`;
+}
+for (const type of ["pointerover", "focusin", "click"]) {
+  document.addEventListener(type, (event) => {
+    const hint = event.target.closest && event.target.closest(".hint");
+    if (hint) requestAnimationFrame(() => placeHint(hint));
+  });
+}
