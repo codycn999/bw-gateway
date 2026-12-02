@@ -446,23 +446,101 @@ def luminance(rgb) -> float:
     return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
 
 
+# Theme configuration for the accent (shadcn/ui style: one set of CSS variables
+# per theme). The saved accent supplies only hue and saturation (HSL); each
+# theme sets its own lightness for the two shades:
+#   normal: the accent's own lightness, clamped into this range
+#   hover:  normal lightness plus this step (same H and S, lighter or darker)
+# Both shades get a label color ("ink") readable on each of them.
+#   surface: minimum contrast of the normal shade against the page background,
+#            so a primary button never fades into a dark page
+ACCENT_LIGHTNESS = {
+    "light": {"normal": (0.30, 0.62), "hover": -0.08, "surface": None},
+    "dark": {"normal": (0.50, 0.78), "hover": +0.08, "surface": (3.0, [0x0a / 255] * 3)},
+}
+MIN_CONTRAST = 4.5
+
+
+def hex_rgb(value: str) -> List[float]:
+    return [int(value[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+
+
+def rgb_hex(rgb) -> str:
+    return "#" + "".join("%02x" % round(min(max(c, 0.0), 1.0) * 255) for c in rgb)
+
+
+def contrast(a, b) -> float:
+    la, lb = sorted((luminance(a), luminance(b)))
+    return (lb + 0.05) / (la + 0.05)
+
+
+def accent_shades(accent: str, theme: str) -> Dict[str, str]:
+    """{normal, hover, ink} for one theme, derived from the accent's H and S."""
+    import colorsys
+    conf = ACCENT_LIGHTNESS[theme]
+    h, l, sat = colorsys.rgb_to_hls(*hex_rgb(accent))
+    lo, hi = conf["normal"]
+    step = conf["hover"]
+    base = min(max(l, lo), hi)
+    black, white = [0.0] * 3, [1.0] * 3
+
+    def shades(base_l):
+        hover_l = min(max(base_l + step, 0.0), 1.0)
+        return (colorsys.hls_to_rgb(h, base_l, sat), colorsys.hls_to_rgb(h, hover_l, sat))
+
+    def worst(ink, pair):
+        return min(contrast(ink, c) for c in pair)
+
+    surface = conf["surface"]
+    for _ in range(60):
+        pair = shades(base)
+        ink = black if worst(black, pair) >= worst(white, pair) else white
+        visible = surface is None or contrast(pair[0], surface[1]) >= surface[0]
+        if visible and worst(ink, pair) >= MIN_CONTRAST:
+            break
+        # Lighten on a dark page (helps both checks there); elsewhere move both
+        # shades away from the ink, keeping the hover step.
+        up = surface is not None or ink is black
+        base = min(max(base + (0.02 if up else -0.02), 0.0), 1.0)
+    normal = accent if abs(base - l) < 1e-9 else rgb_hex(pair[0])
+    return {"normal": normal, "hover": rgb_hex(pair[1]), "ink": rgb_hex(ink)}
+
+
 def theme_css() -> str:
-    """Keep arbitrary user colors legible on buttons and dark surfaces."""
+    """Accent CSS variables for each theme; keeps any user color legible."""
+    import colorsys
     accent = accent_color()
-    rgb = [int(accent[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-    lum = luminance(rgb)
-    ink = "#000000" if (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05) else "#ffffff"
+    rgb = hex_rgb(accent)
     # Links/focus outlines need a lighter variant of very dark accents.
     text = rgb[:]
-    while (luminance(text) + 0.05) / (luminance([0x24 / 255] * 3) + 0.05) < 4.5:
+    while contrast(text, [0x24 / 255] * 3) < MIN_CONTRAST:
         text = [c + (1 - c) * 0.08 for c in text]
-    readable = "#" + "".join("%02x" % round(c * 255) for c in text)
     # ...and a darker variant of very light accents for the light theme.
     dark = rgb[:]
-    while (1.05) / (luminance(dark) + 0.05) < 4.5:
+    while contrast(dark, [1.0] * 3) < MIN_CONTRAST:
         dark = [c * 0.92 for c in dark]
-    strong = "#" + "".join("%02x" % round(c * 255) for c in dark)
-    return ":root{--acc:%s;--acc-ink:%s;--acc-text:%s;--acc-strong:%s}" % (accent, ink, readable, strong)
+    h, _, sat = colorsys.rgb_to_hls(*rgb)
+    blocks = {}
+    for theme in ACCENT_LIGHTNESS:
+        sh = accent_shades(accent, theme)
+        blocks[theme] = "--acc:%s;--acc-hover:%s;--acc-ink:%s" % (sh["normal"], sh["hover"], sh["ink"])
+    return (":root{--acc-h:%d;--acc-s:%d%%;--acc-text:%s;--acc-strong:%s;%s}"
+            ":root[data-theme=dark]{%s}"
+            "@media(prefers-color-scheme:dark){:root[data-theme=system]{%s}}"
+            % (round(h * 360), round(sat * 100), rgb_hex(text), rgb_hex(dark), blocks["light"],
+               blocks["dark"], blocks["dark"]))
+
+
+def shade_swatches(accent: str) -> str:
+    """Normal and hover shades of the accent in each theme, on that theme's page color."""
+    out = ""
+    for theme, label, page_bg in (("light", "浅色主题", "#ffffff"), ("dark", "深色主题", "#0a0a0a")):
+        sh = accent_shades(accent, theme)
+        cells = "".join("<span class=swatch style='background:%s;color:%s'>%s<code>%s</code></span>"
+                        % (sh[k], sh["ink"], name, sh[k].upper()) for k, name in (("normal", "常态"), ("hover", "悬浮")))
+        out += "<div class=swatch-row style='background:%s'><span class=swatch-label style='color:%s'>%s</span>%s</div>" % (
+            page_bg, "#737373" if theme == "light" else "#a3a3a3", label, cells)
+    return "<div class=swatches aria-label='强调色在各主题下的两档'>%s</div>" % out
 
 
 THEMES = {"system": ("跟随系统", "随操作系统切换浅色或深色"),
@@ -477,9 +555,9 @@ def theme_mode() -> str:
 
 
 CSS = """
-:root{--radius:10px;--background:oklch(1 0 0);--foreground:oklch(.145 0 0);--card:oklch(1 0 0);--muted:oklch(.97 0 0);--muted-foreground:oklch(.556 0 0);--accent:oklch(.97 0 0);--border:oklch(.922 0 0);--input:oklch(.922 0 0);--ring:oklch(.708 0 0);--destructive:oklch(.577 .245 27.325);--warning:oklch(.555 .163 48.998);--sidebar:oklch(.985 0 0);--sidebar-accent:oklch(.97 0 0);--sidebar-border:oklch(.922 0 0);--field:transparent;--row-hover:oklch(.97 0 0 / 60%);--shadow-xs:0 1px 2px 0 rgb(0 0 0 / .05);--shadow-sm:0 1px 3px 0 rgb(0 0 0 / .1),0 1px 2px -1px rgb(0 0 0 / .1);--brand:var(--acc-strong);color-scheme:light}
-:root[data-theme=dark]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}
-@media(prefers-color-scheme:dark){:root[data-theme=system]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}}
+:root{--radius:10px;--background:oklch(1 0 0);--foreground:oklch(.145 0 0);--card:oklch(1 0 0);--muted:oklch(.97 0 0);--muted-foreground:oklch(.556 0 0);--accent:oklch(.97 0 0);--border:oklch(.922 0 0);--input:oklch(.922 0 0);--ring:oklch(.708 0 0);--destructive:oklch(.577 .245 27.325);--warning:oklch(.555 .163 48.998);--sidebar:oklch(.985 0 0);--sidebar-accent:oklch(.97 0 0);--sidebar-border:oklch(.922 0 0);--field:transparent;--button-bg:var(--background);--row-hover:oklch(.97 0 0 / 60%);--shadow-xs:0 1px 2px 0 rgb(0 0 0 / .05);--shadow-sm:0 1px 3px 0 rgb(0 0 0 / .1),0 1px 2px -1px rgb(0 0 0 / .1);--brand:var(--acc-strong);color-scheme:light}
+:root[data-theme=dark]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--button-bg:var(--field);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}
+@media(prefers-color-scheme:dark){:root[data-theme=system]{--background:oklch(.145 0 0);--foreground:oklch(.985 0 0);--card:oklch(.205 0 0);--muted:oklch(.269 0 0);--muted-foreground:oklch(.708 0 0);--accent:oklch(.269 0 0);--border:oklch(1 0 0 / 10%);--input:oklch(1 0 0 / 15%);--ring:oklch(.556 0 0);--destructive:oklch(.704 .191 22.216);--warning:oklch(.828 .189 84.429);--sidebar:oklch(.205 0 0);--sidebar-accent:oklch(.269 0 0);--sidebar-border:oklch(1 0 0 / 10%);--field:oklch(1 0 0 / 4.5%);--button-bg:var(--field);--row-hover:oklch(1 0 0 / 3%);--brand:var(--acc-text);color-scheme:dark}}
 *,::before,::after{box-sizing:border-box;border-color:var(--border)}html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--sidebar);color:var(--foreground);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
 ::selection{background:var(--acc);color:var(--acc-ink)}a{color:inherit;text-decoration:none}main a:not(.button):not(.tag):not(.key-name){color:var(--brand);text-underline-offset:4px}main a:not(.button):not(.tag):not(.key-name):hover{text-decoration:underline}
@@ -519,10 +597,9 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,mono
 input,select,button,.button{font:inherit;font-size:14px;color:var(--foreground);border-radius:8px;min-height:36px;max-width:100%;transition:color .15s,background .15s,border-color .15s,box-shadow .15s}
 input,select{background:var(--field);border:1px solid var(--input);padding:4px 12px;box-shadow:var(--shadow-xs)}input[type=text],input[type=password]{min-width:180px}input::placeholder{color:var(--muted-foreground)}input[readonly]{background:var(--muted)}
 select{appearance:none;min-width:160px;text-overflow:ellipsis;padding-right:32px;background-image:linear-gradient(45deg,transparent 50%,var(--muted-foreground) 50%),linear-gradient(135deg,var(--muted-foreground) 50%,transparent 50%);background-position:calc(100% - 16px) 52%,calc(100% - 12px) 52%;background-size:4px 4px;background-repeat:no-repeat;cursor:pointer}select option,select optgroup{background:var(--card);color:var(--foreground)}
-button,.button{cursor:pointer;display:inline-flex;justify-content:center;align-items:center;gap:8px;padding:0 16px;height:36px;font-weight:500;white-space:nowrap;background:var(--background);border:1px solid var(--input);box-shadow:var(--shadow-xs)}
-:root[data-theme=dark] button,:root[data-theme=dark] .button{background:var(--field)}
+button,.button{cursor:pointer;display:inline-flex;justify-content:center;align-items:center;gap:8px;padding:0 16px;height:36px;font-weight:500;white-space:nowrap;background:var(--button-bg);border:1px solid var(--input);box-shadow:var(--shadow-xs)}
 button:hover,.button:hover{background:var(--accent);text-decoration:none}
-button.primary,.button.primary{background:var(--acc);border-color:transparent;color:var(--acc-ink)}button.primary:hover,.button.primary:hover{background:color-mix(in oklab,var(--acc) 90%,var(--background))}
+button.primary,.button.primary{background:var(--acc);border-color:transparent;color:var(--acc-ink)}button.primary:hover,.button.primary:hover{background:var(--acc-hover)}
 button.danger{color:var(--destructive);border-color:color-mix(in oklab,var(--destructive) 30%,var(--input))}button.danger:hover{background:color-mix(in oklab,var(--destructive) 10%,transparent)}
 button.ghost{background:transparent!important;border-color:transparent;box-shadow:none}button.ghost:hover{background:var(--accent)!important}
 .btn-sm,form.inline button,.topbar button{height:32px;min-height:32px;padding:0 12px;font-size:13px;gap:6px}
@@ -544,6 +621,7 @@ label.field{display:grid;gap:8px;flex:1;font-size:14px;font-weight:500;color:var
 /* Settings */
 .settings-section{max-width:880px}.settings-section>h2{margin-top:0}.appearance{display:flex;gap:24px;align-items:center;flex-wrap:wrap}.appearance-controls{flex:1;min-width:220px}.color-input{width:56px;height:36px;padding:3px;cursor:pointer;min-width:0}.color-form{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.color-form label{font-size:14px;color:var(--muted-foreground)}
 .theme-sample{width:220px;border:1px solid var(--border);border-radius:var(--radius);background:var(--sidebar);padding:8px;flex-shrink:0;display:flex;gap:8px}.sample-nav{width:44px;display:grid;gap:5px;align-content:start;padding-top:4px}.sample-nav i{display:block;height:6px;border-radius:3px;background:var(--border)}.sample-nav i:first-child{background:var(--acc)}.sample-main{flex:1;background:var(--background);border:1px solid var(--border);border-radius:8px;padding:12px}.sample-main b{font-size:12px;display:block;margin-bottom:10px}.sample-main span{display:inline-block;padding:4px 10px;font-size:11px;font-weight:500;background:var(--acc);color:var(--acc-ink);border-radius:6px}
+.swatches{display:grid;gap:8px;margin-top:20px;max-width:520px}.swatch-row{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;flex-wrap:wrap}.swatch-label{font-size:12px;width:64px}.swatch{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;border-radius:8px;font-size:13px;font-weight:500}.swatch code{background:transparent;color:inherit;padding:0;font-size:12px;opacity:.8}
 .color-details{border-top:1px solid var(--border);padding-top:16px;margin-top:20px}.color-details summary{cursor:pointer;color:var(--muted-foreground);font-size:14px}.color-details form{margin-top:12px}.reset{margin-top:16px}
 .theme-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;max-width:520px}.theme-options button{height:auto;flex-direction:column;align-items:flex-start;gap:2px;padding:12px 14px;text-align:left;width:100%}.theme-options button small{font-weight:400;color:var(--muted-foreground);font-size:12px}.theme-options button[aria-pressed=true]{border-color:var(--brand);box-shadow:0 0 0 1px var(--brand)}.theme-options form{margin:0}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.agent-card{padding:0}.card-section{padding:16px 24px;border-bottom:1px solid var(--border)}.card-section:last-child{border-bottom:0}.card-section h3{margin-bottom:10px}.card-section>.helper:last-child{margin-bottom:0}.card-section .row>input[type=text]{flex:1 1 240px}
@@ -1014,15 +1092,17 @@ def settings_page(request: Request):
             "<div class=theme-sample role=img aria-label='当前主题预览：自定义强调色'>"
             "<div class=sample-nav><i></i><i></i><i></i><i></i></div>"
             "<div class=sample-main><b>你的工作空间</b><span>主要操作</span></div></div></div>"
-            "<details class=color-details><summary>输入 HEX 色值</summary>"
+            "%s<details class=color-details><summary>输入 HEX 色值</summary>"
             "<form method=post action='/do' class=color-form>%s<input type=hidden name=op value=setting>"
             "<input type=hidden name=key value=accent_color><input type=hidden name=back value='/settings'>"
             "<label for=accent-hex>HEX 色值</label><input id=accent-hex type=text name=value value='%s' "
             "pattern='#[0-9a-fA-F]{6}' maxlength=7 required placeholder='#b4ed72' spellcheck=false autocomplete=off>"
             "<button class=primary>保存 HEX 色值</button></form></details><div class=reset>%s</div></div>"
             % (info_hint("界面采用 shadcn/ui 风格，支持浅色与深色。保存后应用到整个面板，所有管理员共享。"), themes,
-               info_hint("强调色用于主要操作、当前导航和绑定标记。保存后应用到整个面板，所有管理员共享。"),
-               csrf_field(s), accent, accent.upper(), csrf_field(s), accent,
+               info_hint("强调色用于主要操作、当前导航和绑定标记。保存后应用到整个面板，所有管理员共享。"
+                         "<br><br>强调色只取色相和饱和度（HSL 的 H、S），每个主题按自己的配置决定亮度 L："
+                         "常态一档、悬浮一档，按钮文字自动选黑或白，保证两档都清晰可读。"),
+               csrf_field(s), accent, accent.upper(), shade_swatches(accent), csrf_field(s), accent,
                btn(s, "setting", "恢复默认强调色", {"key": "accent_color", "value": DEFAULT_ACCENT}, "", "/settings")))
     if not ACCESS_ON:
         body += ("<div class='card settings-section'><h2>登录与安全%s</h2><p>Cloudflare Access（Google 登录）未配置。</p></div>"
