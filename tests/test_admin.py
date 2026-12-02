@@ -707,9 +707,9 @@ def test_name_prefix_groups_and_project_view(env, named_groups):
     assert {prefix: {sec["id"] for sec in members} for prefix, members in actual.items()} == named_groups
     assert list(actual)[-1] == ""
     page = adm.get("/secrets").text
-    assert "按名称前缀" in page and "整组绑定" in page and "未分组" in page
+    assert "按名称前缀" in page and "组绑定" in page and "未分组" in page
     assert page.count("<b>ops/token</b>") == 2
-    assert "整组绑定" in adm.get("/agent/muse").text
+    assert "组绑定" in adm.get("/agent/muse").text
     assert "整个项目绑定给" in adm.get("/secrets?group=project").text
     for secret in SECRETS.values():
         assert len(secret.value) < 4 or secret.value not in page
@@ -883,7 +883,7 @@ def test_group_revoke_preserves_env_rules_and_allows_disabled_keys(env, named_gr
     key = create(adm, csrf, "muse")
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
     do(adm, csrf, op="disable", agent="muse")
-    assert "整组解绑" in adm.get("/secrets").text
+    assert "组解绑" in adm.get("/secrets").text
     before = json.dumps(adminmod.STORE.data(), sort_keys=True)
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops2")
     assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before

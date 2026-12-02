@@ -337,9 +337,9 @@ def secret_groups(index: List[dict]) -> Dict[str, List[dict]]:
     return dict(sorted(groups.items(), key=lambda item: (item[0] == "", item[0])))
 
 
-GROUP_HELP = ("可在任意层级整组绑定或解绑；父组包含所有下级子组，子组仅操作自身范围。"
-              "整组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
-              "整组解绑仅移除本组的机密 UUID 绑定；项目绑定、配置规则和 by-uuid 权限仍可能允许读取。")
+GROUP_HELP = ("可在任意层级组绑定或组解绑；父组包含所有下级子组，子组仅操作自身范围。"
+              "组绑定仅包含当前列表中的机密，之后新增的同前缀机密需再次绑定。"
+              "组解绑仅移除本组的机密 UUID 绑定；项目绑定、配置规则和 by-uuid 权限仍可能允许读取。")
 
 
 def direct_group_count(a: dict, members: List[dict]) -> int:
@@ -355,7 +355,7 @@ def group_actions(s: dict, prefix: str, members: List[dict], agents: List[dict],
                     [a for a in agents if direct_group_count(a, members)])
         if not eligible:
             continue
-        label = "整组绑定" if bind else "整组解绑"
+        label = "组绑定" if bind else "组解绑"
         op = "grant_group" if bind else "revoke_group"
         if fixed_agent:
             a = eligible[0]
@@ -398,9 +398,11 @@ def secret_group_sections(s: dict, groups: Dict[str, List[dict]], agents: List[d
         if subgroups:
             content += "<div class=group-children>%s</div>" % "".join(render(child) for child in subgroups)
         label = prefix + "/" if prefix else "未分组"
+        # The actions sit on the heading row; clicking a control inside
+        # <summary> does not toggle the group.
         return ("<details class='card table-card secret-group' aria-label='%s' open>"
-                "<summary class=group-heading><span class=group-title>%s</span> <span class=mute>%s</span></summary>"
-                "<div class=group-tools>%s</div>%s</details>"
+                "<summary class=group-heading><span class=group-title>%s</span> <span class='mute group-count'>%s</span>"
+                "<span class=group-tools>%s</span></summary>%s</details>"
                 % (esc(label), esc(label), count,
                    group_actions(s, prefix, members, agents, back, fixed_agent=fixed_agent), content))
 
@@ -538,7 +540,7 @@ label.field{display:grid;gap:8px;flex:1;font-size:14px;font-weight:500;color:var
 .view-switch{display:inline-flex;gap:0;padding:3px;margin-bottom:20px;border-radius:10px;background:var(--muted);max-width:100%}.view-switch .button{height:30px;min-height:30px;padding:0 12px;border:1px solid transparent;background:transparent!important;box-shadow:none;color:var(--muted-foreground);border-radius:7px}.view-switch .button:hover{color:var(--foreground)}.view-switch .button[aria-current=page]{background:var(--background)!important;color:var(--foreground);box-shadow:var(--shadow-sm);border-color:var(--border)}
 /* Collapsible groups */
 .secret-group{padding:0;overflow:hidden}.group-heading{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;overflow-wrap:anywhere}.group-heading::-webkit-details-marker{display:none}.group-heading::before{content:"";width:6px;height:6px;border-right:1.5px solid var(--muted-foreground);border-bottom:1.5px solid var(--muted-foreground);transform:rotate(-45deg);transition:transform .15s;margin:0 4px 0 2px;flex-shrink:0}.secret-group[open]>.group-heading::before{transform:rotate(45deg)}.group-heading:hover{background:var(--row-hover)}
-.group-title{font:600 14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.group-heading .mute{font-size:12px}.group-tools{padding:0 16px 12px;display:flex;flex-wrap:wrap;gap:4px 0}.group-children{margin:4px 12px 12px 16px;padding-left:12px;border-left:1px solid var(--border)}.group-children>.secret-group{margin:8px 0;box-shadow:none}.group-members{overflow-x:auto}.group-members table{border-top:1px solid var(--border)}.secret-group>.card-head{padding:16px 16px 0;margin-bottom:8px}.secret-group select{min-width:190px}
+.group-title{font:600 14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.group-heading .mute{font-size:12px}.group-heading .group-tools{padding:0;margin-left:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px 0;cursor:default}.group-heading .group-tools form.inline{margin:0 0 0 6px}.group-tools{padding:0 16px 12px;display:flex;flex-wrap:wrap;gap:4px 0}.group-children{margin:4px 12px 12px 16px;padding-left:12px;border-left:1px solid var(--border)}.group-children>.secret-group{margin:8px 0;box-shadow:none}.group-members{overflow-x:auto}.group-members table{border-top:1px solid var(--border)}.secret-group>.card-head{padding:16px 16px 0;margin-bottom:8px}.secret-group select{min-width:190px}
 /* Settings */
 .settings-section{max-width:880px}.settings-section>h2{margin-top:0}.appearance{display:flex;gap:24px;align-items:center;flex-wrap:wrap}.appearance-controls{flex:1;min-width:220px}.color-input{width:56px;height:36px;padding:3px;cursor:pointer;min-width:0}.color-form{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.color-form label{font-size:14px;color:var(--muted-foreground)}
 .theme-sample{width:220px;border:1px solid var(--border);border-radius:var(--radius);background:var(--sidebar);padding:8px;flex-shrink:0;display:flex;gap:8px}.sample-nav{width:44px;display:grid;gap:5px;align-content:start;padding-top:4px}.sample-nav i{display:block;height:6px;border-radius:3px;background:var(--border)}.sample-nav i:first-child{background:var(--acc)}.sample-main{flex:1;background:var(--background);border:1px solid var(--border);border-radius:8px;padding:12px}.sample-main b{font-size:12px;display:block;margin-bottom:10px}.sample-main span{display:inline-block;padding:4px 10px;font-size:11px;font-weight:500;background:var(--acc);color:var(--acc-ink);border-radius:6px}
@@ -555,7 +557,7 @@ label.field{display:grid;gap:8px;flex:1;font-size:14px;font-weight:500;color:var
 @media(max-width:860px){body{background:var(--background)}.card-section{padding:14px 16px}.sidebar{position:sticky;inset:auto;top:0;width:auto;flex-direction:row;align-items:center;gap:4px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--sidebar)}.brand{padding:4px}.brand small,.brand-text,.nav-caption,.sidebar-foot{display:none}.sidebar-group{padding:0;min-width:0;flex:1}.sidebar nav{display:flex;gap:2px;overflow-x:auto}.nav-link{white-space:nowrap;padding:0 10px}
 .workspace{margin:0;border:0;border-radius:0;box-shadow:none;min-height:0}.topbar{padding:0 16px}main{padding:20px 16px 32px}h1{font-size:22px}.stats{gap:10px}.stat{padding:16px}.stat strong{font-size:24px}.stat .tag{position:static;margin-top:8px}.card{padding:16px}.table-card,.secret-group{padding:0}
 input[type=text],input[type=password]{min-width:0}.row>input,.row>select,.row>label.field{width:100%;flex-basis:100%}.row>button{width:100%}.table-card table{min-width:600px}.theme-sample{width:100%;max-width:280px}.theme-options{grid-template-columns:1fr}
-.group-tools .inline{display:flex;width:100%}.group-tools select{flex:1;min-width:0}.group-heading .mute{flex-basis:100%;margin-left:16px}.group-children{margin:4px 6px 8px 8px;padding-left:6px}.toolbar input[type=search]{width:100%}.view-switch{display:flex}.view-switch .button{flex:1}}
+.group-tools .inline{display:flex;width:100%}.group-tools select{flex:1;min-width:0}.group-heading .group-count{flex:1 1 auto}.group-heading .group-tools{margin-left:16px;flex-basis:100%;justify-content:flex-start}.group-heading .group-tools form.inline{margin:4px 6px 0 0}.group-heading .group-tools form.inline:not(:has(select)){width:auto}.group-children{margin:4px 6px 8px 8px;padding-left:6px}.toolbar input[type=search]{width:100%}.view-switch{display:flex}.view-switch .button{flex:1}}
 @media(max-width:480px){.stats{grid-template-columns:1fr 1fr}.stat small{display:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 """
