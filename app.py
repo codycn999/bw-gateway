@@ -495,39 +495,67 @@ async def _no_store(request: Request, call_next):
 
 HELP = """# bw-gateway 使用说明
 
-用途：用你的网关 key 读取 Bitwarden 机密。用户会在对话中给你机密 UUID 或项目 UUID，只读取用户给出的 UUID。
+用途：用你的网关 key 读取 Bitwarden 机密。这把 key 能读哪些机密由管理员在面板里授权，你自己查清单、按任务需要读取。
 
 每个请求都带请求头 `Authorization: Bearer <网关 key>`。key 只能放在请求头里，不要放进 URL（会被拒绝，400）。
 
+## 推荐流程
+
+1. 先列出这把 key 能读的机密（只有名字和 UUID，不含值，可以放心查看）：
+   curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/secrets
+2. 按名字挑出任务需要的那几个，记下 UUID。用不到的不要读。
+3. 用 UUID 取值，取值时遵守下面的「安全规则」，让值直接进入目标程序，不经过你的眼睛。
+
+管理员绑定或解绑后清单立即变化。需要的机密不在清单里，就告诉用户缺哪个，不要猜 UUID。
+（少数 key 是"按 UUID 读取"模式，清单为空，只能读用户在对话中给出的 UUID；/v1/whoami 的 allow 里有 by-uuid 就是这种。）
+
 ## 接口
 
-- 单个机密的值（text/plain）：
-  curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/value/<机密UUID>
-- 单个机密（JSON {{"id","name","value","note"}}）：
-  curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/secrets/<机密UUID>
-- 项目里的全部机密（JSON {{"project","secrets":[{{"id","name","value","note"}}]}}）：
-  curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/projects/<项目UUID>/secrets
-- 多个机密（JSON {{"secrets":{{"<UUID>":"<值>"}},"missing":[...]}}，最多 50 个）：
-  curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" -H "Content-Type: application/json" -d '{{"names":["<UUID1>","<UUID2>"]}}' {base}/v1/secrets/batch
-- 列出这把 key 现在能读的机密（名字和 UUID，不含值）：GET {base}/v1/secrets
-  用户没给 UUID、或不确定有没有权限时，先调这个。管理员在面板里绑定或解绑后立即生效。
-- 确认 key 可用、查看绑定规则：GET {base}/v1/whoami
+- 列出能读的机密（JSON {{"secrets":[{{"name","id"}}]}}，不含值）：GET {base}/v1/secrets
+- 确认 key 可用、查看这把 key 的名字和授权规则：GET {base}/v1/whoami
+- 单个机密的值（text/plain，最适合放进环境变量）：GET {base}/v1/value/<机密UUID>
+- 单个机密（JSON {{"id","name","value","note"}}）：GET {base}/v1/secrets/<机密UUID>
+- 项目里你能读的全部机密（JSON {{"project","secrets":[{{"id","name","value","note"}}]}}）：GET {base}/v1/projects/<项目UUID>/secrets
+- 多个机密（POST，JSON {{"secrets":{{"<UUID>":"<值>"}},"missing":[...]}}，最多 50 个）：
+  {base}/v1/secrets/batch ，请求体 {{"names":["<UUID1>","<UUID2>"]}}
+
+除 /v1/secrets 和 /v1/whoami 外，其余接口的响应里都有机密明文，只能按下面的方式使用，不要直接运行后看输出。
+
+## 安全规则（必须遵守）
+
+原则：机密明文只在运行的程序之间传递，不出现在你能看到或会被保存下来的任何地方。你的工具输出会进入对话记录，被看到就等于泄露。
+
+正确做法：在同一条命令或脚本里取值，放进环境变量后直接运行目标程序，命令本身不产生含机密的输出：
+
+  OPENAI_API_KEY="$(curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/value/<UUID>)" python run.py
+
+或先导出再用（同一个 shell 会话内）：
+
+  export DB_PASSWORD="$(curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/value/<UUID>)"
+  psql ...    # 程序自己从环境变量读
+
+需要从标准输入读密码的程序，用管道传入：
+
+  curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/value/<UUID> | docker login -u <用户> --password-stdin <仓库>
+
+禁止：
+
+- 不要单独运行取值的 curl 然后看结果；不要 echo、print、cat、printenv、env、set -x 等任何会把值打印出来的操作，也不要为了"确认取到了"而打印值（要确认就只看长度：echo ${{#DB_PASSWORD}}）。
+- 不要把明文写进命令行参数（例如 --password=明文、mysql -p明文），参数会进 shell 历史，运行时 ps 也看得到。用 $变量 引用，或用管道 / 标准输入。
+- 不要把明文或网关 key 写进文件、代码、提交、日志、笔记或记忆，也不要缓存到磁盘；需要时重新读取。确实要生成配置文件时，用 600 权限，用完删除，并告诉用户文件位置。
+- 不要在回复里出现明文或网关 key，也不要复述其中一部分。
+- 程序报错时，检查错误信息里有没有带出明文；有的话不要转述原文，只说明出错原因。
+- 只读取任务需要的机密，不要为了"看看"而批量读取。
 
 ## 返回码
 
 - 200 成功
 - 401 key 错误或缺失。不要反复重试，连续失败会导致 IP 被封 15 分钟。
-- 404 UUID 不存在或无权读取。核对 UUID，不要猜测其他 UUID。
+- 404 UUID 不存在或无权读取。核对 /v1/secrets 清单，不要猜测其他 UUID。
 - 429 请求过于频繁（每把 key 每分钟 60 次）或 IP 被暂时封禁。按 Retry-After 等待。
 - 502/503 网关或 Bitwarden 暂时不可用，稍后重试一次，仍失败就告诉用户。
 
-## 安全规则
-
-- 机密的值只用于完成任务：直接传给需要它的命令或写入环境变量，例如
-  export OPENAI_API_KEY="$(curl -fsS -H "Authorization: Bearer $BW_GATEWAY_KEY" {base}/v1/value/<UUID>)"
-- 不要在回复、日志、提交、文件或命令输出中显示机密的值或网关 key。
-- 不要把机密或 key 写进代码仓库、记忆或笔记，也不要缓存到磁盘；需要时重新读取。
-- 只读取用户明确给出的 UUID，不要枚举或猜测。
+网关会记录每次读取（哪把 key、什么时间、读了哪个机密，不记录值）。
 """
 
 
