@@ -21,6 +21,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 import grants
+import tenants
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bw-gateway")
@@ -72,6 +73,12 @@ _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4
 class Agent:
     name: str
     patterns: List[str] = field(default_factory=list)
+    tenant: str = tenants.DEFAULT
+
+    @property
+    def qualified(self) -> str:
+        """Name unique across tenants (agent names are only unique within one)."""
+        return self.name if self.tenant == tenants.DEFAULT else "%s/%s" % (self.tenant, self.name)
 
     @property
     def by_uuid(self) -> bool:
@@ -189,8 +196,10 @@ class RateLimiter:
 class Vault:
     """Bitwarden SDK wrapper: lazy login, one SDK call at a time, cached name index."""
 
-    def __init__(self, index_ttl: int):
+    def __init__(self, index_ttl: int, tenant_id: str = tenants.DEFAULT):
         self.index_ttl = index_ttl
+        self.tenant_id = tenant_id
+        self.signature = None
         self._lock = threading.Lock()
         self._client: Optional[Tuple[BitwardenClient, str]] = None
         self._index: Optional[List[dict]] = None
@@ -200,17 +209,41 @@ class Vault:
     def logged_in(self) -> bool:
         return self._client is not None
 
-    def _login(self) -> Tuple[BitwardenClient, str]:
-        if self._client is not None:
-            return self._client
-        cur = load_config()
-        token = cur.get("BWS_ACCESS_TOKEN", "")
-        org = cur.get("BWS_ORGANIZATION_ID", "")
+    def reset(self) -> None:
+        """Forget the login and the cached index (the tenant's credentials changed)."""
+        self._client = None
+        self._index = None
+        self._index_at = 0.0
+
+    def _credentials(self) -> Tuple[str, str, str]:
+        """(token, organization id, server url) of this vault's tenant."""
+        t = REGISTRY.get(self.tenant_id)
+        if t is None or t.token_from_env:
+            cur = load_config()
+            token = cur.get("BWS_ACCESS_TOKEN", "")
+            org = cur.get("BWS_ORGANIZATION_ID", "")
+            server = cur.get("BWS_SERVER_URL", "https://vault.bitwarden.com")
+        else:
+            org, server, token = t.org_id, t.server_url, ""
+            if t.token_enc:
+                if MASTER_KEY is None:
+                    log.error("tenant %s has a stored token but GATEWAY_MASTER_KEY is not set", t.id)
+                    raise HTTPException(status_code=503, detail="machine account token not available")
+                try:
+                    token = tenants.decrypt_token(MASTER_KEY, t.id, t.token_enc)
+                except Exception:
+                    log.error("tenant %s: stored token does not decrypt with GATEWAY_MASTER_KEY", t.id)
+                    raise HTTPException(status_code=503, detail="machine account token not available")
         if _is_placeholder(token):
             raise HTTPException(status_code=503, detail="machine account token not configured yet")
         if _is_placeholder(org):
             raise HTTPException(status_code=503, detail="organization id not configured yet")
-        server = cur.get("BWS_SERVER_URL", "https://vault.bitwarden.com").rstrip("/")
+        return token, org, server.rstrip("/")
+
+    def _login(self) -> Tuple[BitwardenClient, str]:
+        if self._client is not None:
+            return self._client
+        token, org, server = self._credentials()
         client = BitwardenClient(
             ClientSettings(
                 api_url=server + "/api",
@@ -225,7 +258,7 @@ class Vault:
             log.error("bitwarden login failed: %s", e)
             raise HTTPException(status_code=502, detail="bitwarden login failed")
         self._client = (client, org)
-        log.info("logged in to bitwarden org %s", org)
+        log.info("logged in to bitwarden org %s (tenant %s)", org, self.tenant_id)
         return self._client
 
     def _call(self, fn, what: str):
@@ -288,8 +321,16 @@ LIMITER = RateLimiter(
     fail_window=_int(_cfg, "GATEWAY_AUTH_FAIL_WINDOW", 600),
     block_seconds=_int(_cfg, "GATEWAY_AUTH_BLOCK_SECONDS", 900),
 )
-VAULT = Vault(index_ttl=_int(_cfg, "GATEWAY_INDEX_TTL", 60))
-GRANTS = grants.GrantStore(_cfg.get("GATEWAY_GRANTS_FILE", grants.GRANTS_FILE_DEFAULT))
+GRANTS_FILE = _cfg.get("GATEWAY_GRANTS_FILE", grants.GRANTS_FILE_DEFAULT)
+INDEX_TTL = _int(_cfg, "GATEWAY_INDEX_TTL", 60)
+MASTER_KEY = tenants.parse_master_key(_cfg.get("GATEWAY_MASTER_KEY", ""))
+REGISTRY = tenants.Registry(tenants.registry_path(GRANTS_FILE), GRANTS_FILE, _cfg)
+# The default tenant's store and vault. Kept as module names: the admin panel
+# and single-tenant installs use them as before.
+VAULT = Vault(index_ttl=INDEX_TTL)
+GRANTS = grants.GrantStore(GRANTS_FILE)
+_RUNTIMES: Dict[str, Tuple[Vault, grants.GrantStore]] = {tenants.DEFAULT: (VAULT, GRANTS)}
+_RUNTIMES_LOCK = threading.Lock()
 TRUSTED_PROXIES = {
     p.strip() for p in _cfg.get("GATEWAY_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if p.strip()
 }
@@ -303,6 +344,52 @@ app = FastAPI(
     openapi_url="/openapi.json" if _docs else None,
 )
 log.info("loaded %d agent key(s): %s", len(AGENTS), ", ".join(sorted(a.name for a in AGENTS.values())))
+
+
+def runtime(tenant_id: str) -> Tuple[Vault, grants.GrantStore]:
+    """The vault and grant store of one tenant. A tenant whose Bitwarden
+    credentials changed gets logged out, so the next call uses the new ones."""
+    t = REGISTRY.get(tenant_id)
+    if t is None:
+        raise KeyError(tenant_id)
+    with _RUNTIMES_LOCK:
+        rt = _RUNTIMES.get(tenant_id)
+        if rt is None:
+            rt = (Vault(index_ttl=INDEX_TTL, tenant_id=tenant_id), grants.GrantStore(t.grants_file))
+            _RUNTIMES[tenant_id] = rt
+        vault = rt[0]
+        sig = t.credentials_signature()
+        if vault.signature is not None and vault.signature != sig:
+            with vault._lock:
+                vault.reset()
+            log.info("tenant %s: bitwarden credentials changed; logging in again", tenant_id)
+        vault.signature = sig
+        return rt
+
+
+def vault_of(agent: Agent) -> Vault:
+    return runtime(agent.tenant)[0]
+
+
+def store_of(tenant_id: str) -> grants.GrantStore:
+    return runtime(tenant_id)[1]
+
+
+def find_key(digest: str) -> Optional[Agent]:
+    """The agent a key digest belongs to, in any enabled tenant. Every
+    candidate is compared in constant time; a later match wins, as before
+    (a panel key overrides an env line with the same hash)."""
+    agent = None
+    for known, a in AGENTS.items():
+        if hmac.compare_digest(known, digest):
+            agent = a
+    for tid, t in sorted(REGISTRY.tenants().items(), key=lambda kv: kv[0] != tenants.DEFAULT):
+        if t.disabled:
+            continue
+        for known, name in grants.panel_keys(store_of(tid).data()).items():
+            if hmac.compare_digest(known, digest):
+                agent = Agent(name, [], tid)
+    return agent
 
 
 def client_ip(request: Request) -> str:
@@ -337,13 +424,7 @@ def authenticate(request: Request) -> Agent:
         raw = auth[7:].strip()
     agent = None
     if raw:
-        digest = hash_key(raw)
-        for known, a in AGENTS.items():
-            if hmac.compare_digest(known, digest):
-                agent = a
-        for known, name in grants.panel_keys(GRANTS.data()).items():
-            if hmac.compare_digest(known, digest):
-                agent = Agent(name, [])
+        agent = find_key(hash_key(raw))
         if agent is not None:
             agent = with_grants(agent)
     if agent is None:
@@ -351,9 +432,10 @@ def authenticate(request: Request) -> Agent:
         log.info("auth failed ip=%s path=%s", ip, request.url.path)
         raise HTTPException(status_code=401, detail="unauthorized",
                             headers={"WWW-Authenticate": "Bearer"})
-    if not LIMITER.allow_request(agent.name):
+    if not LIMITER.allow_request(agent.qualified):
         raise HTTPException(status_code=429, detail="rate limit exceeded", headers={"Retry-After": "60"})
     request.state.agent = agent.name
+    request.state.tenant = agent.tenant
     request.state.ip = ip
     return agent
 
@@ -361,7 +443,10 @@ def authenticate(request: Request) -> Agent:
 def with_grants(agent: Agent) -> Optional[Agent]:
     """Add the uuids bound to this agent in the admin panel. None when the
     panel has disabled the agent (its key then fails like a wrong one)."""
-    entry = grants.agent_entry(GRANTS.data(), agent.name)
+    t = REGISTRY.get(agent.tenant)
+    if t is None or t.disabled:
+        return None
+    entry = grants.agent_entry(store_of(agent.tenant).data(), agent.name)
     if not entry:
         return agent
     if entry.get("disabled"):
@@ -369,11 +454,11 @@ def with_grants(agent: Agent) -> Optional[Agent]:
     extra = []
     for target, g in sorted(entry.get("grants", {}).items()):
         extra.append(("project:" if g.get("kind") == "project" else "id:") + target)
-    return Agent(agent.name, agent.patterns + extra)
+    return Agent(agent.name, agent.patterns + extra, agent.tenant)
 
 
 def visible(agent: Agent) -> List[dict]:
-    return [s for s in VAULT.index() if agent.can_read(s["key"], s["id"], s["project_ids"])]
+    return [s for s in vault_of(agent).index() if agent.can_read(s["key"], s["id"], s["project_ids"])]
 
 
 def resolve(agent: Agent, name: str) -> dict:
@@ -382,7 +467,7 @@ def resolve(agent: Agent, name: str) -> dict:
     mine = visible(agent)
     matches = [s for s in mine if s["key"] == name] or [s for s in mine if s["id"] == name.lower()]
     if not matches and agent.by_uuid and _UUID.match(name):
-        matches = [s for s in VAULT.index() if s["id"] == name.lower()]
+        matches = [s for s in vault_of(agent).index() if s["id"] == name.lower()]
     if not matches:
         raise HTTPException(status_code=404, detail="secret not found: %s" % name)
     if len(matches) > 1:
@@ -392,8 +477,8 @@ def resolve(agent: Agent, name: str) -> dict:
 
 
 def audit(request: Request, action: str, names: List[str]) -> None:
-    log.info("audit agent=%s ip=%s action=%s secrets=%s", request.state.agent, request.state.ip,
-             action, ",".join(names))
+    log.info("audit tenant=%s agent=%s ip=%s action=%s secrets=%s", request.state.tenant, request.state.agent,
+             request.state.ip, action, ",".join(names))
 
 
 @app.exception_handler(HTTPException)
@@ -471,13 +556,17 @@ def health():
         "org_configured": not _is_placeholder(cur.get("BWS_ORGANIZATION_ID", "")),
         "logged_in": VAULT.logged_in,
         "agents": len(set(a.name for a in AGENTS.values()) | set(grants.panel_keys(GRANTS.data()).values())),
+        "tenants": len(REGISTRY.tenants()),
     }
 
 
 @app.get("/v1/whoami")
 def whoami(request: Request):
     agent = authenticate(request)
-    return {"agent": agent.name, "allow": agent.patterns}
+    out = {"agent": agent.name, "allow": agent.patterns}
+    if agent.tenant != tenants.DEFAULT:
+        out["tenant"] = agent.tenant
+    return out
 
 
 @app.get("/v1/secrets")
@@ -502,7 +591,7 @@ def get_batch(request: Request, names: List[str] = Body(..., embed=True)):
             if e.status_code not in (404, 409):
                 raise
             missing.append(n)
-    values = VAULT.get_many(list(dict.fromkeys(found.values())))
+    values = vault_of(agent).get_many(list(dict.fromkeys(found.values())))
     audit(request, "batch", list(found))
     return {"secrets": {n: values[i]["value"] for n, i in found.items() if i in values}, "missing": missing}
 
@@ -512,11 +601,12 @@ def get_project(project_id: str, request: Request):
     """Every secret in one Bitwarden project that this key may read, with values."""
     agent = authenticate(request)
     pid = project_id.lower()
-    pool = VAULT.index() if agent.by_uuid else visible(agent)
+    vault = vault_of(agent)
+    pool = vault.index() if agent.by_uuid else visible(agent)
     items = [s for s in pool if pid in s["project_ids"]]
     if not items:
         raise HTTPException(status_code=404, detail="project not found: %s" % project_id)
-    values = VAULT.get_many([s["id"] for s in items])
+    values = vault.get_many([s["id"] for s in items])
     audit(request, "project:" + pid, [s["key"] for s in items])
     return {"project": pid,
             "secrets": sorted((values[s["id"]] for s in items if s["id"] in values), key=lambda v: v["name"])}
@@ -526,7 +616,7 @@ def get_project(project_id: str, request: Request):
 def get_secret(name: str, request: Request):
     agent = authenticate(request)
     s = resolve(agent, name)
-    secret = VAULT.get_many([s["id"]])[s["id"]]
+    secret = vault_of(agent).get_many([s["id"]])[s["id"]]
     audit(request, "get", [s["key"]])
     return secret
 
@@ -536,7 +626,7 @@ def get_value(name: str, request: Request):
     """Bare value as text/plain, for `export X=$(curl ...)`."""
     agent = authenticate(request)
     s = resolve(agent, name)
-    secret = VAULT.get_many([s["id"]])[s["id"]]
+    secret = vault_of(agent).get_many([s["id"]])[s["id"]]
     audit(request, "get", [s["key"]])
     return PlainTextResponse(secret["value"])
 
@@ -546,6 +636,6 @@ def legacy_get_by_key(key: str, request: Request):
     """Old route, kept so existing callers keep working. Now scoped like /v1."""
     agent = authenticate(request)
     s = resolve(agent, key)
-    secret = VAULT.get_many([s["id"]])[s["id"]]
+    secret = vault_of(agent).get_many([s["id"]])[s["id"]]
     audit(request, "get", [s["key"]])
     return {"secret": {"id": secret["id"], "key": secret["name"], "value": secret["value"], "note": secret["note"]}}

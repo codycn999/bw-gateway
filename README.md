@@ -206,6 +206,40 @@ automatically adjust for contrast. **恢复默认强调色** restores the defaul
 The preference is shared by all administrators, persists in `grants.json`
 under `settings.accent_color`, and takes effect without restarting the service.
 
+## Several secret stores (tenants)
+
+One gateway can serve several independent Bitwarden Secrets Manager stores.
+A tenant is one organization + machine-account token, the Google account
+that manages it, and its own gateway keys and uuid bindings. A key belongs to
+exactly one tenant and reads only that tenant's store: `/v1/secrets` lists only
+its own names, and a `by-uuid` key given another tenant's uuid gets `404`.
+Agents call the gateway exactly as before; the key decides the tenant.
+
+An install without `/var/lib/bw-gateway/tenants.json` is a single tenant,
+`default`, built from the env file and the existing `grants.json`. Nothing
+is moved: the default tenant keeps `GATEWAY_GRANTS_FILE` and its token in
+`/etc/bw-gateway/env`. Other tenants live in
+`/var/lib/bw-gateway/tenants/<id>/grants.json`; their machine-account tokens
+are stored in `tenants.json`, encrypted (AES-256-GCM) with
+`GATEWAY_MASTER_KEY`, which lives only in the env file.
+
+```bash
+python3 /opt/bw-gateway/scripts/tenant.py master-key | sudo tee -a /etc/bw-gateway/env >/dev/null
+sudo systemctl restart bw-gateway                 # once, to load the master key
+sudo python3 /opt/bw-gateway/scripts/tenant.py add acme boss@example.com 'Acme'
+sudo python3 /opt/bw-gateway/scripts/tenant.py set-bitwarden acme <organization-uuid>   # token asked without echo
+sudo python3 /opt/bw-gateway/scripts/tenant.py list
+sudo python3 /opt/bw-gateway/scripts/tenant.py disable acme      # its keys get 401 at once
+```
+
+Changes apply on the next request. A Google account can belong to one tenant
+only. Audit lines carry `tenant=`. Losing the master key means entering each
+tenant's token again; keys and bindings are unaffected. Isolation is inside
+the app: root on the VM can read the master key.
+
+Per-tenant admin panels (each Google account sees only its own tenant) come
+in the next step; until then the panel manages the default tenant only.
+
 ## Limits and logging
 
 - 60 requests per key per minute (`GATEWAY_RATE_PER_MIN`).
