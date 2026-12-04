@@ -6,6 +6,7 @@ port-forward. It writes the grant store (grants.py); the gateway picks up
 every change on its next request. The panel never reads or shows a secret
 value: it only lists names and uuids from Bitwarden to help pick one.
 """
+import contextvars
 import hashlib
 import hmac
 import html
@@ -22,6 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 
 import app as gw
 import grants as G
+import tenants as TN
 
 log = gw.log
 _cfg = gw.load_config()
@@ -51,8 +53,12 @@ ACCESS_SKIP_PASSWORD_DEFAULT = _cfg.get("GATEWAY_ADMIN_ACCESS_SKIP_PASSWORD", ""
 
 
 def skip_password() -> bool:
+    """A verified Google login is enough. Always so for tenants other than the
+    default one: the admin password belongs to the server owner."""
     if not ACCESS_ON:
         return False
+    if (CURRENT_TENANT.get() or TN.DEFAULT) != TN.DEFAULT:
+        return True
     v = gw.GRANTS.data().get("settings", {}).get("access_skip_password")
     return ACCESS_SKIP_PASSWORD_DEFAULT if v is None else bool(v)
 if any((ACCESS_TEAM, ACCESS_AUD, ACCESS_EMAILS)) and not ACCESS_ON:
@@ -66,7 +72,48 @@ except Exception:
     TZ = None
 
 LOGIN_LIMITER = gw.RateLimiter(per_key_per_min=10 ** 6, fail_limit=5, fail_window=900, block_seconds=900)
-STORE = gw.GRANTS
+
+# ---------------------------------------------------------------------------
+# Tenants. Every request belongs to exactly one tenant: a Cloudflare Access
+# login to the tenant that Google account is bound to, a local (SSH) login to
+# the default tenant. STORE and vault() always act on the current request's
+# tenant; outside a request they fail instead of guessing.
+# ---------------------------------------------------------------------------
+
+CURRENT_TENANT: contextvars.ContextVar = contextvars.ContextVar("bwg_tenant", default=None)
+
+
+def tenant_id() -> str:
+    tid = CURRENT_TENANT.get()
+    if tid is None:
+        raise RuntimeError("no tenant bound to this request")
+    return tid
+
+
+def current_tenant() -> TN.Tenant:
+    t = gw.REGISTRY.get(tenant_id())
+    if t is None:
+        raise HTTPException(status_code=403, detail="租户不存在")
+    return t
+
+
+def is_superadmin() -> bool:
+    """Owners of the default tenant (and local SSH logins) manage tenants."""
+    return tenant_id() == TN.DEFAULT
+
+
+class _TenantStore:
+    """The current tenant's GrantStore."""
+
+    def __getattr__(self, name):
+        return getattr(gw.store_of(tenant_id()), name)
+
+
+STORE = _TenantStore()
+
+
+def vault() -> gw.Vault:
+    return gw.runtime(tenant_id())[0]
 
 app = FastAPI(title="bw-gateway admin", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -93,12 +140,12 @@ class Sessions:
         self._lock = threading.Lock()
         self._s: Dict[str, dict] = {}
 
-    def create(self, email: Optional[str] = None) -> str:
+    def create(self, email: Optional[str] = None, tenant: str = TN.DEFAULT) -> str:
         token = secrets.token_urlsafe(32)
         now = time.monotonic()
         with self._lock:
             self._s[token] = {"csrf": secrets.token_urlsafe(24), "born": now, "seen": now, "flash": [],
-                              "email": email}
+                              "email": email, "tenant": tenant}
         return token
 
     def get(self, token: Optional[str]) -> Optional[dict]:
@@ -152,8 +199,9 @@ def access_email(token: str) -> Optional[str]:
         log.warning("admin: cloudflare access token rejected: %s", type(e).__name__)
         return None
     email = str(claims.get("email", "")).lower()
-    if email not in ACCESS_EMAILS:
-        log.warning("admin: cloudflare access email not allowed: %s", email[:80])
+    t = gw.REGISTRY.for_email(email)
+    if t is None or t.disabled:
+        log.warning("admin: cloudflare access email not bound to an active tenant: %s", email[:80])
         return None
     return email
 
@@ -173,6 +221,11 @@ async def guard(request: Request, call_next):
                                  + (" or through Cloudflare Access" if ACCESS_ON else ""), status_code=403)
     request.state.email = email
     request.state.new_token = None
+    tenant = gw.REGISTRY.for_email(email) if email else gw.REGISTRY.get(TN.DEFAULT)
+    if tenant is None or tenant.disabled:
+        return PlainTextResponse("forbidden: this account has no active secret store", status_code=403)
+    request.state.tenant = tenant.id
+    CURRENT_TENANT.set(tenant.id)
     if request.method == "POST":
         origin = request.headers.get("origin")
         if origin and origin not in ("http://" + host, "https://" + host):
@@ -205,8 +258,9 @@ async def form(request: Request) -> Dict[str, str]:
 def session_of(request: Request) -> Optional[dict]:
     s = SESSIONS.get(request.cookies.get(COOKIE))
     email = getattr(request.state, "email", None)
-    # A session lives where it was opened: locally, or for one Access identity.
-    if s is not None and s.get("email") != email:
+    # A session lives where it was opened: locally, or for one Access identity,
+    # and for the tenant that identity belonged to then.
+    if s is not None and (s.get("email") != email or s.get("tenant") != tenant_id()):
         s = None
     if s is None and email and skip_password():
         # No password needed: open the session on this very request (the guard
@@ -214,9 +268,9 @@ def session_of(request: Request) -> Optional[dict]:
         # withheld cookie could turn into a redirect loop.
         token = getattr(request.state, "new_token", None)
         if token is None:
-            token = SESSIONS.create(email)
+            token = SESSIONS.create(email, tenant_id())
             request.state.new_token = token
-            log.info("admin login ok via=cloudflare-access %s by=access-only", email)
+            log.info("admin login ok via=cloudflare-access %s tenant=%s by=access-only", email, tenant_id())
         s = SESSIONS.get(token)
     return s
 
@@ -252,6 +306,9 @@ def _http_error(request: Request, exc: HTTPException):
 
 
 def env_agents() -> Dict[str, gw.Agent]:
+    """Keys from /etc/bw-gateway/env belong to the default tenant."""
+    if tenant_id() != TN.DEFAULT:
+        return {}
     return {a.name: a for a in gw.AGENTS.values()}
 
 
@@ -284,27 +341,29 @@ def orphans() -> List[str]:
     return sorted(n for n, e in d.get("agents", {}).items() if n not in env and not e.get("hash"))
 
 
-_projects_cache = {"at": 0.0, "names": {}}
+_projects_cache: Dict[str, dict] = {}
 
 
 def project_names() -> Dict[str, str]:
     """{project uuid: name}; empty if the SDK call fails (names are only a nicety)."""
-    if time.monotonic() - _projects_cache["at"] < 60:
-        return _projects_cache["names"]
+    cache = _projects_cache.setdefault(tenant_id(), {"at": 0.0, "names": {}, "sig": None})
+    v = vault()
+    if time.monotonic() - cache["at"] < 60 and cache["sig"] == v.signature:
+        return cache["names"]
     names = {}
     try:
-        with gw.VAULT._lock:
-            data = gw.VAULT._call(lambda c, org: c.projects().list(org), "list projects")
+        with v._lock:
+            data = v._call(lambda c, org: c.projects().list(org), "list projects")
         names = {str(p.id).lower(): p.name for p in (data.data or [])}
     except Exception as e:
         log.info("project names unavailable: %s", getattr(e, "detail", e))
-    _projects_cache.update(at=time.monotonic(), names=names)
+    cache.update(at=time.monotonic(), names=names, sig=v.signature)
     return names
 
 
 def vault_index() -> Optional[List[dict]]:
     try:
-        return gw.VAULT.index()
+        return vault().index()
     except HTTPException as e:
         log.warning("admin: secret list unavailable: %s", e.detail)
         return None
@@ -674,22 +733,26 @@ def page(title: str, body: str, s: Optional[dict]) -> str:
     shell = ""
     if s is not None:
         nav = ""
-        active = title if title in ("按机密查看", "操作记录", "设置") else "网关 key 与授权"
-        for href, label, glyph in (("/", "网关 key 与授权", "keys"), ("/secrets", "按机密查看", "secrets"),
-                                   ("/log", "操作记录", "log"), ("/settings", "设置", "settings")):
+        active = title if title in ("按机密查看", "操作记录", "设置", "租户管理") else "网关 key 与授权"
+        links = [("/", "网关 key 与授权", "keys"), ("/secrets", "按机密查看", "secrets"),
+                 ("/log", "操作记录", "log"), ("/settings", "设置", "settings")]
+        if is_superadmin():
+            links.append(("/tenants", "租户管理", "shield"))
+        for href, label, glyph in links:
             nav += "<a class=nav-link href='%s'%s>%s<span>%s</span></a>" % (
                 href, ' aria-current="page"' if label == active else "", icon(glyph), label)
         who = s.get("email") or "管理员"
+        tenant = current_tenant()
         shell = ("<a class=skip href='#content'>跳到主要内容</a><aside class=sidebar>%s"
                  "<div class=sidebar-group><div class=nav-caption>工作空间</div><nav aria-label='主导航'>%s</nav></div>"
                  "<div class=sidebar-foot><span class=avatar aria-hidden=true>%s</span><span class=who>"
                  "<strong>%s</strong><small>%s</small></span></div></aside>"
-                 "<div class=workspace><header class=topbar><div class=breadcrumb><span>控制台</span>"
+                 "<div class=workspace><header class=topbar><div class=breadcrumb><span title='当前机密库（租户）'>%s</span>"
                  "<span class=sep aria-hidden=true></span><strong>%s</strong></div>"
                  "<form method=post action='/logout'>%s<button class=ghost>%s退出登录</button></form></header>"
                  % (brand, nav, esc(who[:1].upper()), esc(who),
                     "Cloudflare Access" if s.get("email") else "本地 · SSH 端口转发",
-                    esc(title), csrf_field(s), icon("logout")))
+                    esc(tenant.name), esc(title), csrf_field(s), icon("logout")))
     flash = ""
     if s is not None:
         for kind, msg in s.pop("flash", []):
@@ -808,9 +871,9 @@ async def login(request: Request):
 
 
 def start_session(email: Optional[str]) -> RedirectResponse:
-    token = SESSIONS.create(email)
-    log.info("admin login ok via=%s by=%s", ("cloudflare-access " + email) if email else "local",
-             "access-only" if email and skip_password() else "password")
+    token = SESSIONS.create(email, tenant_id())
+    log.info("admin login ok via=%s tenant=%s by=%s", ("cloudflare-access " + email) if email else "local",
+             tenant_id(), "access-only" if email and skip_password() else "password")
     r = RedirectResponse("/", status_code=303)
     set_session_cookie(r, token, secure=bool(email))
     return r
@@ -1112,6 +1175,14 @@ def settings_page(request: Request):
                          "常态一档、悬浮一档，按钮文字自动选黑或白，保证两档都清晰可读。"),
                csrf_field(s), accent, accent.upper(), shade_swatches(accent), csrf_field(s), accent,
                btn(s, "setting", "恢复默认强调色", {"key": "accent_color", "value": DEFAULT_ACCENT}, "", "/settings")))
+    body += bitwarden_card(s)
+    if tenant_id() != TN.DEFAULT:
+        body += ("<div class='card settings-section'><h2>登录与安全%s</h2><p>使用绑定的 Google 账号登录：%s</p>"
+                 "<p><a href='/cdn-cgi/access/logout'>只退出 Cloudflare 登录</a></p></div>"
+                 % (info_hint("这个机密库只能用绑定的 Google 账号通过 Cloudflare Access 登录，不需要管理员密码。"
+                              "请确保该 Google 账号开启了两步验证。"),
+                    esc("、".join(current_tenant().owner_emails) or "（未绑定）")))
+        return HTMLResponse(page("设置", body, s))
     if not ACCESS_ON:
         body += ("<div class='card settings-section'><h2>登录与安全%s</h2><p>Cloudflare Access（Google 登录）未配置。</p></div>"
                  % info_hint("面板只能通过 SSH 打开，始终需要管理员密码。"))
@@ -1134,6 +1205,71 @@ def settings_page(request: Request):
                          "请确保 Google 账号开启了两步验证。通过 SSH 打开面板时始终需要密码。改动立即生效。"),
                state, warn, toggle))
     return HTMLResponse(page("设置", body, s))
+
+
+def token_status(t: TN.Tenant) -> str:
+    if t.token_from_env:
+        return "<span class='tag ok'>服务器配置文件</span>"
+    if t.token_enc and t.org_id:
+        return "<span class='tag ok'>已配置 · 加密保存</span>"
+    return "<span class='tag bad'>未配置</span>"
+
+
+def bitwarden_form(s: dict, action: str, t: TN.Tenant, extra: Dict[str, str]) -> str:
+    hidden = "".join("<input type=hidden name='%s' value='%s'>" % (esc(k), esc(v)) for k, v in extra.items())
+    return ("<form method=post action='%s' class='row create-form'>%s%s<input type=hidden name=op value=bitwarden>"
+            "<label class=field>组织 ID<input type=text name=org_id value='%s' required maxlength=36 "
+            "pattern='[0-9a-fA-F-]{36}' placeholder='Bitwarden 组织 UUID' spellcheck=false autocomplete=off></label>"
+            "<label class=field>机器账号 access token<input type=password name=token required "
+            "autocomplete=new-password placeholder='%s'></label>"
+            "<button class=primary>测试并保存</button></form>"
+            % (esc(action), csrf_field(s), hidden, esc(t.org_id),
+               "粘贴新的 token（保存后不再显示）" if t.configured else "粘贴 token"))
+
+
+def bitwarden_card(s: dict) -> str:
+    t = current_tenant()
+    if gw.MASTER_KEY is None:
+        form_html = ("<p class=mute>服务器还没有配置 <code>GATEWAY_MASTER_KEY</code>，暂不能在面板里保存 token。"
+                     "%s</p>" % ("在 VM 上运行 <code>scripts/tenant.py master-key</code> 生成。" if is_superadmin() else
+                                 "请联系管理员。"))
+    else:
+        form_html = bitwarden_form(s, "/do", t, {"back": "/settings"})
+    src = ("token 来自服务器配置文件。在这里保存新的 token 后，改为加密保存在面板数据里。" if t.token_from_env else
+           "token 加密保存，任何页面和日志都不会显示它。")
+    return ("<div class='card settings-section'><h2>Bitwarden 连接%s</h2>"
+            "<p>状态：%s　组织 ID：<code>%s</code></p>%s</div>"
+            % (info_hint("这个机密库对应的 Bitwarden 组织和机器账号。保存前会先用新的 token 登录一次并列出机密，"
+                         "失败则不保存。%s" % src),
+               token_status(t), esc(t.org_id or "未设置"), form_html))
+
+
+def check_bitwarden(tid: str, org: str, token: str, server: str) -> None:
+    """Log in with these credentials and list secrets once; GrantError if that fails."""
+    if not TN.UUID_RE.match(org):
+        raise G.GrantError("组织 ID 应为 UUID")
+    if not token:
+        raise G.GrantError("token 不能为空")
+    v = gw.Vault(index_ttl=0, tenant_id=tid)
+    v._credentials = lambda: (token, org, server)
+    try:
+        v.index()
+    except HTTPException as e:
+        raise G.GrantError("连接 Bitwarden 失败（%s），未保存。请检查 token 和组织 ID" % e.detail)
+
+
+def save_bitwarden(tid: str, f: Dict[str, str]) -> str:
+    if gw.MASTER_KEY is None:
+        raise G.GrantError("服务器未配置 GATEWAY_MASTER_KEY，无法保存 token")
+    t = gw.REGISTRY.get(tid)
+    if t is None:
+        raise G.GrantError("没有这个租户：%s" % tid)
+    org, token = f.get("org_id", "").strip().lower(), f.get("token", "").strip()
+    check_bitwarden(tid, org, token, t.server_url)
+    gw.REGISTRY.update(lambda d: TN.set_bitwarden(d, tid, gw.MASTER_KEY, org, token, t.server_url))
+    _projects_cache.pop(tid, None)
+    log.info("admin: tenant %s bitwarden connection saved (org %s)", tid, org)
+    return "Bitwarden 连接已保存，token 已加密存储，立即生效"
 
 
 ACTION_NAMES = {"grant_group": "分组绑定", "revoke_group": "分组解绑",
@@ -1204,14 +1340,14 @@ async def do(request: Request):
             name = G.check_name(f.get("name") if op == "create" else f.get("agent"))
             key = "bwg_" + secrets.token_urlsafe(32)
             digest = gw.hash_key(key)
-            if digest in gw.AGENTS:
+            if gw.find_key(digest) is not None:
                 raise G.GrantError("key 冲突，请重试")
             if op == "create":
                 STORE.update(lambda d: G.create_agent(d, name, digest, f.get("note", "").strip()[:200], env, key))
                 return show_key(s, name, key, "新建")
             STORE.update(lambda d: G.rotate_key(d, name, digest, key))
             return show_key(s, name, key, "更换后")
-        name = G.check_name(f.get("agent")) if op != "setting" else ""
+        name = G.check_name(f.get("agent")) if op not in ("setting", "bitwarden") else ""
         if op in ("disable", "enable"):
             STORE.update(lambda d: G.set_disabled(d, name, op == "disable", env))
             msg = "已停用 %s，它的 key 立即失效" % name if op == "disable" else "已重新启用 %s" % name
@@ -1229,7 +1365,7 @@ async def do(request: Request):
                     raise G.GrantError("未知主题")
                 STORE.update(lambda d: G.set_setting(d, "theme", value))
                 msg = "主题已切换为：%s" % THEMES[value][0]
-            elif setting == "access_skip_password" and ACCESS_ON:
+            elif setting == "access_skip_password" and ACCESS_ON and tenant_id() == TN.DEFAULT:
                 value = f.get("value") == "1"
                 if not value and not PASSWORD_HASH:
                     raise G.GrantError("还没有设置管理员密码，不能开启密码验证")
@@ -1237,6 +1373,8 @@ async def do(request: Request):
                 msg = "已改为：Google 登录后%s管理员密码" % ("不需要" if value else "需要")
             else:
                 raise G.GrantError("未知设置")
+        elif op == "bitwarden":
+            msg = save_bitwarden(tenant_id(), f)
         elif op == "note":
             STORE.update(lambda d: G.set_note(d, name, f.get("note", "").strip()[:200], env))
             msg = "备注已保存"
@@ -1309,9 +1447,114 @@ async def do(request: Request):
         else:
             raise G.GrantError("未知操作")
         s["flash"].append(("i", msg))
-    except G.GrantError as e:
+    except (G.GrantError, TN.TenantError) as e:
         s["flash"].append(("e", str(e)))
     return RedirectResponse(back, status_code=303)
+
+
+# ---------------------------------------------------------------------------
+# Tenant management (owners of the default tenant and local SSH logins only).
+# It manages tenants themselves; it never shows another tenant's keys,
+# bindings or secret names.
+# ---------------------------------------------------------------------------
+
+
+def require_superadmin(request: Request, f: Optional[Dict[str, str]] = None) -> dict:
+    s = require(request, f)
+    if not is_superadmin():
+        raise HTTPException(status_code=404, detail="页面不存在")
+    return s
+
+
+def tenant_key_count(t: TN.Tenant) -> int:
+    n = len(G.panel_keys(gw.store_of(t.id).data()))
+    if t.id == TN.DEFAULT:
+        n += len({a.name for a in gw.AGENTS.values()})
+    return n
+
+
+@app.get("/tenants", response_class=HTMLResponse)
+def tenants_page(request: Request):
+    s = require_superadmin(request)
+    rows = ""
+    for t in sorted(gw.REGISTRY.tenants().values(), key=lambda t: (t.id != TN.DEFAULT, t.id)):
+        tid = esc(t.id)
+        state = btn_tenant(s, "enable" if t.disabled else "disable", t.id,
+                           "重新启用" if t.disabled else "停用", "primary" if t.disabled else "danger") \
+            if t.id != TN.DEFAULT else "<span class=mute>你的机密库</span>"
+        rows += ("<tr data-row><td><b>%s</b><div class='mono mute'>%s</div></td><td>%s"
+                 "<details><summary class=mute>修改</summary>"
+                 "<form method=post action='/tenants/do' class=row>%s<input type=hidden name=op value=emails>"
+                 "<input type=hidden name=tenant value='%s'><label class=field>Google 账号（多个用逗号分隔）"
+                 "<input type=text name=emails value='%s' required></label><button>保存</button></form></details></td>"
+                 "<td>%s<div class='mono mute'>%s</div>%s</td><td>%d</td><td>%s %s</td></tr>"
+                 % (esc(t.name), tid, esc(", ".join(t.owner_emails)) or "<span class=mute>未绑定</span>",
+                    csrf_field(s), tid, esc(",".join(t.owner_emails)),
+                    token_status(t), esc(t.org_id),
+                    ("<details><summary class=mute>设置 token</summary>%s</details>"
+                     % bitwarden_form(s, "/tenants/do", t, {"tenant": t.id})) if gw.MASTER_KEY is not None else "",
+                    tenant_key_count(t),
+                    "<span class='tag bad'>已停用</span>" if t.disabled else "<span class='tag ok'>启用</span>", state))
+    warn = ""
+    if gw.MASTER_KEY is None:
+        warn = ("<div class=flash>%s<div>服务器还没有配置 <code>GATEWAY_MASTER_KEY</code>：可以新建租户，"
+                "但不能保存它们的 token。在 VM 上运行 <code>scripts/tenant.py master-key</code>，"
+                "把输出加进 /etc/bw-gateway/env 后重启服务。</div></div>" % icon("info"))
+    body = ("<h1>租户管理</h1><p class=mute>每个租户是一套独立的 Bitwarden 机密库，由绑定的 Google 账号登录管理，"
+            "彼此看不到对方的网关 key、授权和机密。这里只管理租户本身。</p>%s"
+            "<div class='card table-card'><div class=card-head><div><h2>全部租户</h2></div></div>"
+            "<table id=tenants-table><tr><th>租户</th><th>Google 账号</th><th>Bitwarden</th><th>网关 key</th>"
+            "<th>状态</th></tr>%s</table></div>"
+            "<div class=card><h2>新建租户%s</h2><form method=post action='/tenants/do' class='row create-form'>%s"
+            "<input type=hidden name=op value=create>"
+            "<label class=field>租户 ID<input type=text name=tenant required pattern='[a-z0-9][a-z0-9\\-]{0,31}' "
+            "maxlength=32 placeholder='例如 team-a'></label>"
+            "<label class=field>显示名<input type=text name=name maxlength=60 placeholder='例如 A 团队'></label>"
+            "<label class=field>Google 账号<input type=email name=emails required placeholder='someone@gmail.com'></label>"
+            "<button class=primary>%s新建</button></form></div>"
+            % (warn, rows,
+               info_hint("新建后，把这个 Google 账号加进 Cloudflare Access 应用的允许列表，对方即可用它登录面板，"
+                         "在“设置”里填写自己的 Bitwarden 组织 ID 和机器账号 token。一个 Google 账号只能属于一个租户。"),
+               csrf_field(s), icon("plus")))
+    return HTMLResponse(page("租户管理", body, s))
+
+
+def btn_tenant(s: dict, op: str, tid: str, label: str, cls: str) -> str:
+    return ("<form class=inline method=post action='/tenants/do'>%s<input type=hidden name=op value='%s'>"
+            "<input type=hidden name=tenant value='%s'><button class='%s'>%s</button></form>"
+            % (csrf_field(s), esc(op), esc(tid), cls, esc(label)))
+
+
+@app.post("/tenants/do")
+async def tenants_do(request: Request):
+    f = await form(request)
+    s = require_superadmin(request, f)
+    op, tid = f.get("op", ""), f.get("tenant", "").strip().lower()
+    emails = [e for e in f.get("emails", "").replace("，", ",").split(",") if e.strip()]
+    try:
+        if op == "create":
+            if not emails:
+                raise TN.TenantError("请填写 Google 账号")
+            gw.REGISTRY.update(lambda d: TN.create_tenant(d, tid, f.get("name", "")[:60], emails))
+            msg = "已新建租户 %s。记得把 %s 加进 Cloudflare Access 的允许列表" % (tid, ", ".join(emails))
+        elif op == "emails":
+            if not emails:
+                raise TN.TenantError("至少保留一个 Google 账号")
+            gw.REGISTRY.update(lambda d: TN.set_emails(d, tid, emails))
+            msg = "已更新 %s 的 Google 账号" % tid
+        elif op in ("disable", "enable"):
+            gw.REGISTRY.update(lambda d: TN.set_disabled(d, tid, op == "disable"))
+            msg = ("已停用 %s：它的网关 key 立即失效，面板也无法登录" % tid if op == "disable"
+                   else "已重新启用 %s" % tid)
+        elif op == "bitwarden":
+            msg = save_bitwarden(tid, f)
+        else:
+            raise TN.TenantError("未知操作")
+        log.info("admin: tenant op=%s tenant=%s by=%s", op, tid, s.get("email") or "local")
+        s["flash"].append(("i", msg))
+    except (G.GrantError, TN.TenantError) as e:
+        s["flash"].append(("e", str(e)))
+    return RedirectResponse("/tenants", status_code=303)
 
 
 @app.get("/health")

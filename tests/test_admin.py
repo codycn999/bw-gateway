@@ -43,6 +43,8 @@ def env(monkeypatch, tmp_path):
     import admin as adminmod
     adminmod = importlib.reload(adminmod)
     adminmod.LOCAL_PEERS.add("testclient")
+    # Helpers called directly by tests act on the default tenant, like a local login.
+    adminmod.CURRENT_TENANT.set("default")
     FakeSecrets.calls.clear()
     gw = TestClient(appmod.app)
     adm = TestClient(adminmod.app, base_url=LOCAL, follow_redirects=False)
@@ -217,13 +219,13 @@ def test_rename_keeps_credentials_grants_and_metadata(env):
     do(adm, csrf, op="note", agent="muse", note="keep key note")
     do(adm, csrf, op="grant", agent="muse", target=DB_ID, note="keep secret note")
     do(adm, csrf, op="grant", agent="muse", target=PROJ, note="keep project note")
-    before = json.loads(json.dumps(adminmod.STORE.data()["agents"]["muse"]))
+    before = json.loads(json.dumps(adminmod.gw.store_of("default").data()["agents"]["muse"]))
     page = adm.get("/agent/muse").text
     assert "name=new_name" in page and "修改名称" in page
 
     r = do(adm, csrf, op="rename", agent="muse", new_name=" Production-CI ", back="/agent/muse")
     assert r.status_code == 303 and r.headers["location"] == "/agent/production-ci"
-    state = adminmod.STORE.data()
+    state = adminmod.gw.store_of("default").data()
     assert "muse" not in state["agents"]
     assert state["agents"]["production-ci"] == before
     assert state["log"][-1]["action"] == "rename"
@@ -242,7 +244,7 @@ def test_rename_keeps_credentials_grants_and_metadata(env):
     assert "href='/agent/muse'" not in adm.get("/").text
     assert G.GrantStore(str(tmp / "state" / "grants.json")).data()["agents"]["production-ci"] == before
     do(adm, csrf, op="note", agent="production-ci", note="after rename")
-    assert adminmod.STORE.data()["agents"]["production-ci"]["note"] == "after rename"
+    assert adminmod.gw.store_of("default").data()["agents"]["production-ci"]["note"] == "after rename"
 
 
 @pytest.mark.parametrize("new_name", ["", "../muse", "<script>", "x" * 41, "cody", "other", "orphan"])
@@ -251,7 +253,7 @@ def test_rename_rejects_invalid_and_taken_names_atomically(env, new_name):
     csrf = login(adm)
     create(adm, csrf, "muse")
     create(adm, csrf, "other")
-    adminmod.STORE.update(lambda d: G.set_note(d, "orphan", "removed env key", {"orphan"}))
+    adminmod.gw.store_of("default").update(lambda d: G.set_note(d, "orphan", "removed env key", {"orphan"}))
     before = (tmp / "state" / "grants.json").read_bytes()
     do(adm, csrf, op="rename", agent="muse", new_name=new_name, back="/agent/muse")
     assert (tmp / "state" / "grants.json").read_bytes() == before
@@ -265,13 +267,13 @@ def test_rename_disabled_and_hash_only_keys(env):
     do(adm, csrf, op="grant", agent="muse", target=DB_ID)
     do(adm, csrf, op="disable", agent="muse")
     do(adm, csrf, op="rename", agent="muse", new_name="renamed")
-    assert adminmod.STORE.data()["agents"]["renamed"]["disabled"]
+    assert adminmod.gw.store_of("default").data()["agents"]["renamed"]["disabled"]
     assert gw.get("/v1/whoami", headers=bearer(key)).status_code == 401
     do(adm, csrf, op="enable", agent="renamed")
     assert gw.get("/v1/value/" + DB_ID, headers=bearer(key)).text == "db-pass"
 
     old_key = "bwg_hash_only_for_rename"
-    adminmod.STORE.update(lambda d: G.create_agent(d, "legacy", hashlib.sha256(old_key.encode()).hexdigest(), "", set()))
+    adminmod.gw.store_of("default").update(lambda d: G.create_agent(d, "legacy", hashlib.sha256(old_key.encode()).hexdigest(), "", set()))
     do(adm, csrf, op="rename", agent="legacy", new_name="legacy-renamed")
     assert read_key(adm, csrf, "legacy-renamed").status_code == 409
     assert gw.get("/v1/whoami", headers=bearer(old_key)).json()["agent"] == "legacy-renamed"
@@ -313,7 +315,7 @@ def test_saved_key_available_after_reload_and_login(env):
     # Ordinary pages and audit logs don't embed the key.
     for path in ("/", "/agent/muse", "/secrets", "/log"):
         assert key not in adm.get(path).text
-    adminmod.STORE = G.GrantStore(str(tmp / "state" / "grants.json"))
+    adminmod.gw._RUNTIMES["default"] = (adminmod.gw.VAULT, G.GrantStore(str(tmp / "state" / "grants.json")))
     adm.post("/logout", data={"csrf": csrf})
     csrf = login(adm)
     r = read_key(adm, csrf)
@@ -361,7 +363,7 @@ def test_legacy_and_env_keys_remain_hash_only(env):
     gw, adm, adminmod, _ = env
     csrf = login(adm)
     old = "bwg_legacy_only_hash"
-    adminmod.STORE.update(lambda d: G.create_agent(d, "legacy", hashlib.sha256(old.encode()).hexdigest(), "", set()))
+    adminmod.gw.store_of("default").update(lambda d: G.create_agent(d, "legacy", hashlib.sha256(old.encode()).hexdigest(), "", set()))
     assert gw.get("/v1/whoami", headers=bearer(old)).json() == {"agent": "legacy", "allow": []}
     assert read_key(adm, csrf, "legacy").status_code == 409
     assert "更换 key" in adm.get("/agent/legacy").text
@@ -377,12 +379,12 @@ def test_copy_refuses_inconsistent_key_and_store_drops_stale_key(env):
     _, adm, adminmod, _ = env
     csrf = login(adm)
     key = create(adm, csrf, "muse")
-    adminmod.STORE.update(lambda d: d["agents"]["muse"].update(key="wrong-key"))
+    adminmod.gw.store_of("default").update(lambda d: d["agents"]["muse"].update(key="wrong-key"))
     assert read_key(adm, csrf).status_code == 409
-    adminmod.STORE.update(lambda d: G.rotate_key(d, "muse", hashlib.sha256(key.encode()).hexdigest()))
-    assert "key" not in adminmod.STORE.data()["agents"]["muse"]
+    adminmod.gw.store_of("default").update(lambda d: G.rotate_key(d, "muse", hashlib.sha256(key.encode()).hexdigest()))
+    assert "key" not in adminmod.gw.store_of("default").data()["agents"]["muse"]
     with pytest.raises(G.GrantError, match="不匹配"):
-        adminmod.STORE.update(lambda d: G.rotate_key(d, "muse", "a" * 64, key))
+        adminmod.gw.store_of("default").update(lambda d: G.rotate_key(d, "muse", "a" * 64, key))
 
 
 def test_copy_script_and_csp(env):
@@ -458,6 +460,10 @@ def access(env, monkeypatch):
     import admin as adminmod
     adminmod = importlib.reload(adminmod)
     adminmod.LOCAL_PEERS.add("testclient")
+    # The gateway module was loaded before these settings; give its tenant
+    # registry the same config (the default tenant's Google accounts).
+    monkeypatch.setattr(adminmod.gw.REGISTRY, "cfg", adminmod._cfg)
+    adminmod.gw.REGISTRY._sig = object()
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setattr(adminmod, "access_signing_key", lambda token: key.public_key())
@@ -625,7 +631,7 @@ def test_accent_setting_persists_across_sessions_and_pages(env):
     assert saved["settings"]["accent_color"] == "#7c9cff"
     assert saved["log"][-1]["target"] == "accent_color"
     # Reopen the persisted store, as a restarted admin process would.
-    adminmod.STORE = G.GrantStore(str(tmp / "state" / "grants.json"))
+    adminmod.gw._RUNTIMES["default"] = (adminmod.gw.VAULT, G.GrantStore(str(tmp / "state" / "grants.json")))
     for path in ("/", "/secrets", "/agent/chat", "/log", "/settings"):
         assert "--acc:#7c9cff;" in adm.get(path).text
     adm.post("/logout", data={"csrf": csrf})
@@ -639,11 +645,11 @@ def test_accent_setting_persists_across_sessions_and_pages(env):
 def test_accent_setting_rejects_invalid_css(env, value):
     _, adm, adminmod, _ = env
     csrf = login(adm)
-    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    before = json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True)
     do(adm, csrf, op="setting", key="accent_color", value=value, back="/settings")
     page = adm.get("/settings").text
     assert "强调色格式不正确" in page
-    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True) == before
     assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
 
 
@@ -659,7 +665,7 @@ def test_accent_setting_requires_login_and_csrf(env):
 @pytest.mark.parametrize("color", ["#000000", "#ffffff", "#0000ff", "#ff0000", "#777777", "#b4ed72", "#7ac143"])
 def test_custom_accent_has_readable_text(env, color):
     _, _, adminmod, _ = env
-    adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", color))
+    adminmod.gw.store_of("default").update(lambda d: G.set_setting(d, "accent_color", color))
     css = adminmod.theme_css()
     blocks = re.findall(r"--acc:(#[0-9a-f]{6});--acc-hover:(#[0-9a-f]{6});--acc-ink:(#[0-9a-f]{6})", css)
     assert len(blocks) == 3  # light, dark, system-dark
@@ -673,7 +679,7 @@ def test_custom_accent_has_readable_text(env, color):
 @pytest.mark.parametrize("value", ["</style>", None, 123, ["#123456"]])
 def test_invalid_stored_accent_falls_back(env, value):
     _, adm, adminmod, _ = env
-    adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", value))
+    adminmod.gw.store_of("default").update(lambda d: G.set_setting(d, "accent_color", value))
     assert adminmod.accent_color() == adminmod.DEFAULT_ACCENT
     assert adm.get("/login").status_code == 200
 
@@ -783,7 +789,7 @@ def test_bind_at_any_group_depth(env, nested_groups, prefix, names):
     key = create(adm, csrf, "muse")
     do(adm, csrf, op="grant_group", agent="muse", prefix=prefix)
     expected = {nested_groups[name] for name in names}
-    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == expected
+    assert set(adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]) == expected
     for sid in nested_groups.values():
         assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == (200 if sid in expected else 404)
 
@@ -793,21 +799,21 @@ def test_child_revoke_and_parent_rebind(env, nested_groups):
     csrf = login(adm)
     key = create(adm, csrf, "muse")
     do(adm, csrf, op="grant_group", agent="muse", prefix="A")
-    original = dict(adminmod.STORE.data()["agents"]["muse"]["grants"])
+    original = dict(adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"])
     do(adm, csrf, op="revoke_group", agent="muse", prefix="A/B")
     removed = {nested_groups["A/B/S"], nested_groups["A/B/deep/token"]}
     remaining = set(original) - removed
-    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == remaining
+    assert set(adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]) == remaining
     for sid in original:
         assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == (200 if sid in remaining else 404)
     page = adm.get("/agent/muse").text
     assert "已绑定 4/6" in page and "已绑定 0/2" in page
     do(adm, csrf, op="grant_group", agent="muse", prefix="A")
-    grants = adminmod.STORE.data()["agents"]["muse"]["grants"]
+    grants = adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]
     assert set(grants) == set(original)
     assert all(grants[sid] == original[sid] for sid in remaining)
     do(adm, csrf, op="revoke_group", agent="muse", prefix="A")
-    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+    assert not adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]
 
 
 def test_group_bind_is_exact_atomic_and_idempotent(env, named_groups, monkeypatch):
@@ -817,19 +823,19 @@ def test_group_bind_is_exact_atomic_and_idempotent(env, named_groups, monkeypatc
     # Existing notes and timestamps survive a group bind.
     existing_id = sorted(named_groups["ops"])[0]
     do(adm, csrf, op="grant", agent="muse", target=existing_id, note="keep this note")
-    existing = dict(adminmod.STORE.data()["agents"]["muse"]["grants"][existing_id])
+    existing = dict(adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"][existing_id])
     writes = []
-    original_write = adminmod.STORE._write
+    original_write = adminmod.gw.store_of("default")._write
 
     def write(data):
         writes.append(set(data["agents"]["muse"]["grants"]))
         original_write(data)
 
-    monkeypatch.setattr(adminmod.STORE, "_write", write)
+    monkeypatch.setattr(adminmod.gw.store_of("default"), "_write", write)
     r = do(adm, csrf, op="grant_group", agent="muse", prefix="ops", back="/secrets")
     assert r.status_code == 303 and r.headers["location"] == "/secrets"
     assert writes == [named_groups["ops"]]  # a single, complete store write
-    entry = adminmod.STORE.data()["agents"]["muse"]
+    entry = adminmod.gw.store_of("default").data()["agents"]["muse"]
     assert set(entry["grants"]) == named_groups["ops"]
     assert entry["grants"][existing_id] == existing
     for sid in named_groups["ops"]:
@@ -837,11 +843,11 @@ def test_group_bind_is_exact_atomic_and_idempotent(env, named_groups, monkeypatc
     for group in ("ops2", "Ops", "ops-extra", ""):
         for sid in named_groups[group]:
             assert gw.get("/v1/value/" + sid, headers=bearer(key)).status_code == 404
-    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    before = json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True)
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
-    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True) == before
     assert "绑定 0 个机密" in adm.get("/secrets").text
-    assert adminmod.STORE.data()["log"][-1]["action"] == "grant_group"
+    assert adminmod.gw.store_of("default").data()["log"][-1]["action"] == "grant_group"
 
 
 def test_group_revoke_keeps_other_groups_agents_and_project_access(env, named_groups):
@@ -855,7 +861,7 @@ def test_group_revoke_keeps_other_groups_agents_and_project_access(env, named_gr
     do(adm, csrf, op="grant", agent="muse", target=PROJ)
     r = do(adm, csrf, op="revoke_group", agent="muse", prefix="ops", back="/agent/muse")
     assert r.status_code == 303 and r.headers["location"] == "/agent/muse"
-    store = adminmod.STORE.data()
+    store = adminmod.gw.store_of("default").data()
     assert set(store["agents"]["muse"]["grants"]) == named_groups["ops2"] | {PROJ}
     assert set(store["agents"]["other"]["grants"]) == named_groups["ops"]
     page = adm.get("/agent/muse").text
@@ -875,19 +881,19 @@ def test_group_revoke_preserves_env_rules_and_allows_disabled_keys(env, named_gr
     do(adm, csrf, op="grant_group", agent="cody", prefix="ops")
     do(adm, csrf, op="revoke_group", agent="cody", prefix="ops")
     assert "仍可通过项目绑定、配置规则" in adm.get("/secrets").text
-    assert not adminmod.STORE.data()["agents"]["cody"]["grants"]
+    assert not adminmod.gw.store_of("default").data()["agents"]["cody"]["grants"]
     for sid in named_groups["ops"]:
         assert gw.get("/v1/value/" + sid, headers=bearer(KEY_A)).status_code == 200
     key = create(adm, csrf, "muse")
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
     do(adm, csrf, op="disable", agent="muse")
     assert "组解绑" in adm.get("/secrets").text
-    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    before = json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True)
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops2")
-    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True) == before
     assert "这把 key 已停用" in adm.get("/secrets").text
     do(adm, csrf, op="revoke_group", agent="muse", prefix="ops")
-    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+    assert not adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]
     assert gw.get("/v1/whoami", headers=bearer(key)).status_code == 401
 
 
@@ -897,11 +903,11 @@ def test_ungrouped_bind_and_revoke_require_explicit_prefix(env, named_groups):
     key = create(adm, csrf, "muse")
     do(adm, csrf, op="grant_group", agent="muse")
     assert "缺少分组信息" in adm.get("/secrets").text
-    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+    assert not adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]
     do(adm, csrf, op="grant_group", agent="muse", prefix="")
-    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == named_groups[""]
+    assert set(adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]) == named_groups[""]
     do(adm, csrf, op="revoke_group", agent="muse", prefix="")
-    assert not adminmod.STORE.data()["agents"]["muse"]["grants"]
+    assert not adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]
 
 
 @pytest.mark.parametrize("op", ["grant_group", "revoke_group"])
@@ -909,16 +915,16 @@ def test_group_operations_reject_unknown_groups_and_unavailable_vault(env, named
     _, adm, adminmod, _ = env
     csrf = login(adm)
     create(adm, csrf, "muse")
-    before = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    before = json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True)
     for prefix in ("missing", "ops/*", "ops/", "<script>"):
         do(adm, csrf, op=op, agent="muse", prefix=prefix)
         page = adm.get("/secrets").text
         assert "这个分组已不存在" in page and "<script>" not in page
-        assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+        assert json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True) == before
     monkeypatch.setattr(adminmod, "vault_index", lambda: None)
     do(adm, csrf, op=op, agent="muse", prefix="ops")
     assert "无法校验分组" in adm.get("/").text
-    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before
+    assert json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True) == before
 
 
 def test_group_operations_auth_and_broad_key_guards(env, named_groups):
@@ -931,7 +937,7 @@ def test_group_operations_auth_and_broad_key_guards(env, named_groups):
     assert "没有这个网关 key" in adm.get("/secrets").text
     do(adm, csrf, op="grant_group", agent="chat", prefix="ops")
     assert "分组绑定不能限制" in adm.get("/secrets").text
-    assert not adminmod.STORE.data()["agents"]
+    assert not adminmod.gw.store_of("default").data()["agents"]
 
 
 def test_new_group_member_requires_another_bind(env, named_groups, monkeypatch):
@@ -947,7 +953,7 @@ def test_new_group_member_requires_another_bind(env, named_groups, monkeypatch):
     assert gw.get("/v1/value/" + str(sid), headers=bearer(key)).status_code == 404
     do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
     assert gw.get("/v1/value/" + str(sid), headers=bearer(key)).status_code == 200
-    assert set(adminmod.STORE.data()["agents"]["muse"]["grants"]) == named_groups["ops"] | {str(sid)}
+    assert set(adminmod.gw.store_of("default").data()["agents"]["muse"]["grants"]) == named_groups["ops"] | {str(sid)}
 
 
 @pytest.mark.parametrize("op", ["grant_group", "revoke_group"])
@@ -958,7 +964,7 @@ def test_group_operation_failure_rolls_back_all_members(env, named_groups, monke
     if op == "revoke_group":
         do(adm, csrf, op="grant_group", agent="muse", prefix="ops")
     before = (tmp / "state" / "grants.json").read_bytes()
-    before_data = json.dumps(adminmod.STORE.data(), sort_keys=True)
+    before_data = json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True)
     name = "grant" if op == "grant_group" else "revoke"
     original = getattr(G, name)
     calls = []
@@ -974,7 +980,7 @@ def test_group_operation_failure_rolls_back_all_members(env, named_groups, monke
     assert len(calls) == 2
     assert "test batch failure" in adm.get("/secrets").text
     assert (tmp / "state" / "grants.json").read_bytes() == before
-    assert json.dumps(adminmod.STORE.data(), sort_keys=True) == before_data
+    assert json.dumps(adminmod.gw.store_of("default").data(), sort_keys=True) == before_data
 
 
 def test_theme_setting(env):
@@ -990,14 +996,14 @@ def test_theme_setting(env):
     do(adm, csrf, op="setting", key="theme", value="</style>", back="/settings")
     page = adm.get("/settings").text
     assert "未知主题" in page and "data-theme=light" in page
-    adminmod.STORE.update(lambda d: G.set_setting(d, "theme", ["dark"]))
+    adminmod.gw.store_of("default").update(lambda d: G.set_setting(d, "theme", ["dark"]))
     assert adminmod.theme_mode() == adminmod.DEFAULT_THEME
 
 
 @pytest.mark.parametrize("color", ["#ffffff", "#b4ed72", "#ffff00", "#000000"])
 def test_accent_readable_on_light_theme(env, color):
     _, _, adminmod, _ = env
-    adminmod.STORE.update(lambda d: G.set_setting(d, "accent_color", color))
+    adminmod.gw.store_of("default").update(lambda d: G.set_setting(d, "accent_color", color))
     strong = re.search(r"--acc-strong:(#[0-9a-f]{6})", adminmod.theme_css()).group(1)
     lum = adminmod.luminance([int(strong[i:i + 2], 16) / 255 for i in (1, 3, 5)])
     assert 1.05 / (lum + 0.05) >= 4.5
