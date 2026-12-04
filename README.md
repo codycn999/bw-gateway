@@ -237,8 +237,27 @@ only. Audit lines carry `tenant=`. Losing the master key means entering each
 tenant's token again; keys and bindings are unaffected. Isolation is inside
 the app: root on the VM can read the master key.
 
-Per-tenant admin panels (each Google account sees only its own tenant) come
-in the next step; until then the panel manages the default tenant only.
+### Admin panel per tenant
+
+The panel is the same for every tenant, and each login sees only its own
+store: keys, bindings, secret names, settings and the action log. A
+Cloudflare Access login opens the tenant its Google account is bound to; an
+account bound to no active tenant gets `403`. Tenants other than the default
+one log in with Google alone (the admin password belongs to the server
+owner). An SSH port-forward login is the default tenant.
+
+Owners of the default tenant (and SSH logins) also get **租户管理**: create a
+tenant with its Google account, change the account, set a tenant's token,
+disable a tenant (its keys get `401`, its panel `403`). That page shows
+counts, never another tenant's keys or secrets. Each tenant can set its own
+organization id and machine-account token under **设置 → Bitwarden 连接**;
+the panel logs in with the new token and lists secrets before saving, and
+never shows the token again. Saving tokens needs `GATEWAY_MASTER_KEY`.
+
+To let someone in: create the tenant, then add their Google account to the
+Cloudflare Access application's allow policy. The default tenant's accounts
+start as `GATEWAY_ADMIN_ALLOWED_EMAILS`; once `tenants.json` exists, change
+them on the tenant page.
 
 ## Limits and logging
 
