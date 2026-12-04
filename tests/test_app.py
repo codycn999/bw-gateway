@@ -274,3 +274,12 @@ def test_help_no_auth(client):
     assert r.headers["content-type"].startswith("text/markdown")
     assert "https://bw-gateway.example.org/v1/value/" in r.text
     assert client.get("/v1/").status_code == 200
+
+
+def test_help_safe_handling_rules(client):
+    text = client.get("/v1/help").text
+    assert "/v1/secrets" in text and "/v1/whoami" in text
+    assert "--password-stdin" in text          # pipe example
+    assert "${#DB_PASSWORD}" in text           # length-only check, braces survive .format
+    assert "命令行参数" in text and "shell 历史" in text
+    assert "只读取用户明确给出的 UUID" not in text
